@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.cubin
+*.fatbin
+*.ptx
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+.cache/
