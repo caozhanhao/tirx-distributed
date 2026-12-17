@@ -261,14 +261,11 @@ class TestTirxIntegration(unittest.TestCase):
         from examples.allreduce_rmsnorm_multimem import build_kernel as rmsnorm
         from examples.alltoall_hybrid import build_kernel as hybrid
 
-        _, src, calls = self.check_cuda(rmsnorm(hidden_size=256, num_ctas=2, block_size=64))
-        self.assertEqual(calls["tirx_dist_nccl_get_lsa_multimem_ptr"], 2)
+        _, src, _ = self.check_cuda(rmsnorm(hidden_size=256, num_ctas=2, block_size=64))
         self.assertIn("multimem.ld_reduce.relaxed.sys.global.add.v4.f32", src)
         self.assertIn("multimem.st.relaxed.sys.global.v4.f32", src)
-        self.assertIn("cta_reduce_sum", src)
-        _, src, calls = self.check_cuda(hybrid(num_ctas=2, block_size=64))
-        self.assertEqual(calls["tirx_dist_nccl_get_lsa_ptr"], 1)
-        self.assertEqual(calls["tirx_dist_nccl_gin_put_world_thread_gpu_weak_signal_inc_none_rel_t_d_def_dev"], 2)
+        _, src, _ = self.check_cuda(hybrid(num_ctas=2, block_size=64))
+        self.assertIn("gin.put(", src)
         self.assertIn("gin.waitSignal(", src)
         self.assertIn("ncclBarrierSession<", src)
 

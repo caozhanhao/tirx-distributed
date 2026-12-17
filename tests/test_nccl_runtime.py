@@ -2,13 +2,16 @@
 
 import ctypes as ct
 import gc
+import os
 import re
 import sys
+import tempfile
 import types
 import unittest
 import weakref
 from contextlib import ExitStack
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 if __package__:
@@ -31,8 +34,10 @@ class Shim:
         self.calls = []
         self.fail = {}
         self.backend = 2
+        self.signal_pool_size = 8
         self.next_ptr = 0x1000
         self.peer_bias = 0
+        self.unmapped_peer = 1
         self.flags = []
         self.lib = rt._bind_shim_signatures(mock.Mock())
         for name in re.findall(r"\b(tirx_dist_nccl_\w+)\(", rt.shim_source_path().read_text()):
@@ -58,7 +63,7 @@ class Shim:
             self.cfg = cfg._obj
             info._obj.lsa_rank, info._obj.lsa_size = 1, 2
             info._obj.gin_context_count = 2
-            info._obj.gin_signal_count = 8
+            info._obj.gin_signal_count = self.signal_pool_size
             info._obj.gin_counter_count = 3
             info._obj.gin_backend_type = self.backend
             info._obj.dev_comm_bytes = 1024
@@ -78,7 +83,7 @@ class Shim:
             args[-1]._obj.value = args[1].value + 1
         elif op.startswith("get_"):
             win, off, *tail = args
-            if tail[0] != 99:
+            if op != "get_peer_device_pointer" or tail[0] != self.unmapped_peer:
                 # Rank 3 has LSA rank 1. The second team starts at domain slot 2.
                 slot = tail[0] if len(tail) == 2 else 0
                 if op == "get_lsa_device_pointer":
@@ -99,7 +104,9 @@ class TestHostRuntime(unittest.TestCase):
         self.shim = Shim()
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.load = stack.enter_context(mock.patch.object(rt, "load_shim", return_value=self.shim.lib))
+        self.load = stack.enter_context(
+            mock.patch.object(rt, "compile_and_load_shim", return_value=self.shim.lib)
+        )
         self.stack = stack
 
     def context(self, **kwargs):
@@ -109,7 +116,8 @@ class TestHostRuntime(unittest.TestCase):
 
     def test_uid_comm_effective_info_versions_and_cached_device(self):
         self.assertEqual(Context.get_unique_id(cxx="compiler"), UID)
-        self.load.assert_called_once_with(cxx="compiler")
+        self.load.assert_called_once()
+        self.assertEqual(self.load.call_args.kwargs["cxx"], "compiler")
         ctx = self.context(config=Config.gin(gin_type="proxy"), nccl_include="/paired/include")
         self.assertEqual(self.shim.calls[1][2:], (4, UID, 3))
         self.assertEqual(self.shim.cfg.gin_type, 2)
@@ -129,6 +137,26 @@ class TestHostRuntime(unittest.TestCase):
         self.assertIn("-I/new", flags)
         self.assertIn("-DNCCL_GIN_PROXY_ENABLE=1", flags)
         self.assertIn("-DNCCL_GIN_GDAKI_ENABLE=1", flags)
+
+    def test_host_and_device_use_same_discovered_headers(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp).resolve()
+            inc, lib = root / "include", root / "lib"
+            (inc / "nccl_device").mkdir(parents=True)
+            lib.mkdir()
+            for name in ("nccl.h", "nccl_device.h", "nccl_device/host.h"):
+                (inc / name).touch()
+            (lib / "libnccl.so.2").touch()
+            os.environ["NCCL_HOME"] = str(root)
+            a = self.context()
+            self.assertEqual(self.load.call_args.kwargs["include_dirs"][0], inc)
+            del os.environ["NCCL_HOME"]
+            with Context.from_existing_comm(55, rank=3, nranks=4, nccl_lib_dir=lib) as b:
+                self.assertEqual(self.load.call_args.kwargs["include_dirs"][0], inc)
+                for ctx in (a, b):
+                    self.assertIn(f"-I{inc}", ctx.backend_config()["cuda"]["nvcc"])
+                    flags = ctx.backend_config(nccl_include="/other")["cuda"]["nvcc"]
+                    self.assertIn("-I/other", flags)
 
     def test_existing_comm_backend_selection_and_ownership(self):
         for n, backend in ((0, None), (2, "proxy"), (3, "gdaki"), (4, "gpi"), (5, "efa_gda")):
@@ -155,7 +183,31 @@ class TestHostRuntime(unittest.TestCase):
         ):
             with self.subTest(cfg=cfg), self.context(config=cfg) as ctx:
                 self.assertEqual(self.shim.cfg.gin_signal_count, expected)
+                self.assertEqual(ctx.gin_signal_count, expected)
                 self.assertEqual(ctx.config.to_c_struct().gin_signal_count, cfg.gin_signal_count)
+
+    def test_require_excludes_barrier_signals_and_honors_proxy_slot(self):
+        for signals, barriers, usable in (
+            (0, {"world_barriers": 1}, 0),
+            (0, {"rail_barriers": 2}, 0),
+            (1, {"hybrid_barriers": 4}, 1),
+            (0, {}, 1),
+        ):
+            cfg = Config.gin(contexts=1, signals=signals, counters=0, gin_type="proxy", **barriers)
+            self.shim.signal_pool_size = usable + sum(barriers.values())
+            with self.subTest(cfg=cfg), self.context(config=cfg) as ctx:
+                self.assertEqual(ctx.gin_signal_pool_size, self.shim.signal_pool_size)
+                self.assertEqual(ctx.gin_signal_count, usable)
+                ctx.require(replace(cfg, gin_signal_count=usable))
+                with self.assertRaisesRegex(ValueError, "gin_signal_count"):
+                    ctx.require(replace(cfg, gin_signal_count=usable + 1))
+
+    def test_require_never_falls_back_to_requested_count_on_zero(self):
+        self.shim.signal_pool_size = 0
+        cfg = Config.gin(contexts=1, signals=1, counters=0, gin_type="proxy")
+        with self.context(config=cfg) as ctx:
+            with self.assertRaisesRegex(ValueError, "gin_signal_count.*effective 0"):
+                ctx.require(cfg)
 
     def test_tracking_explicit_reverse_teardown_and_external_owner(self):
         ctx = self.context()
@@ -219,12 +271,13 @@ class TestHostRuntime(unittest.TestCase):
                                              "dev_comm_destroy", "comm_destroy"])
 
     def test_pointer_offsets_null_non_lsa_and_validation(self):
+        self.shim.unmapped_peer = 0
         with self.context().alloc_window(32) as win:
             h = win.device_handle_int
             self.assertEqual(win.peer_ptr(1, 31).value, h + 128 + 31)
             self.assertEqual(win.lsa_ptr(0, 4).value, h + 256 + 4)
             self.assertEqual(win.multimem_ptr(7).value, h + 7)
-            self.assertIsNone(win.peer_ptr(99).value)
+            self.assertIsNone(win.peer_ptr(0).value)
             for fn in (lambda off: win.peer_ptr(1, off), lambda off: win.lsa_ptr(0, off),
                        win.multimem_ptr):
                 for off, error in ((True, TypeError), (0.5, TypeError), (-1, ValueError), (32, ValueError)):
@@ -237,29 +290,80 @@ class TestHostRuntime(unittest.TestCase):
             self.shim.peer_bias = bias
             with self.subTest(bias=bias), ctx.alloc_window(64) as win:
                 base = win.device_handle_int
-                self.assertIsNone(win.peer_ptr(99).value)
+                self.assertIsNone(win.peer_ptr(1).value)
                 self.shim.calls.clear()
                 # First lookup is a non-self peer at a nonzero offset. The
                 # correction must also hold at offset 0 and outside the team.
                 self.assertEqual(win.peer_ptr(2, 4).value, base + 256 + 4)
                 self.assertEqual(win.peer_ptr(3, 0).value, base + 384)
                 self.assertEqual(win.peer_ptr(0, 63).value, base + 63)
-                self.assertIsNone(win.peer_ptr(99).value)
+                self.assertIsNone(win.peer_ptr(1).value)
                 self.assertEqual(self.shim.ops.count("get_lsa_device_pointer"), 1)
                 self.assertEqual(self.shim.ops.count("get_peer_device_pointer"), 5)
                 self.assertEqual(win.peer_ptr(2, 8).value, win.lsa_ptr(0, 8).value)
+
+    def test_invalid_comm_inputs_never_reach_native_code(self):
+        for rank, nranks, error in (
+            (True, 2, TypeError), (0, 2.0, TypeError), (-1, 2, ValueError),
+            (2, 2, ValueError), (0, 0, ValueError), (0, 2**31, ValueError),
+        ):
+            with self.subTest(rank=rank, nranks=nranks):
+                with self.assertRaises(error):
+                    Context.init_rank(rank, nranks, UID)
+                with self.assertRaises(error):
+                    Context.from_existing_comm(1, rank=rank, nranks=nranks)
+                with self.assertRaises(error):
+                    Context.from_raw(1, rank=rank, nranks=nranks)
+        for ptr, error in ((True, TypeError), (0, ValueError), (ct.c_void_p(), ValueError),
+                           (-1, ValueError), (2**64 + 5, ValueError)):
+            with self.assertRaises(error):
+                Context.from_existing_comm(ptr, rank=0, nranks=2)
+            with self.assertRaises(error):
+                Context.from_raw(ptr)
+            with self.assertRaises(error):
+                rt.NcclWindow.from_raw(ptr, 1, 4)
+        for kwargs in (dict(lsa_rank=1), dict(lsa_size=2), dict(cuda_dev=2**31)):
+            with self.assertRaises(ValueError):
+                Context.from_raw(1, **kwargs)
+        with self.assertRaises(TypeError):
+            Context.init_rank(0, 2, "x" * 128)
+        self.load.assert_not_called()
+
+    def test_rank_and_view_bounds_before_native_calls(self):
+        with self.context().alloc_window(32) as win:
+            self.shim.calls.clear()
+            for fn, high in (
+                (win.peer_ptr, 4), (win.lsa_ptr, 2), (win.multimem_ptr, 32),
+                (lambda n: win.view((1,), "uint8", byte_offset=n), 32),
+                (lambda n: win.view((1,), "uint8", device_id=n), 2**31),
+                (lambda n: win.view((n,), "uint8"), 2**63),
+            ):
+                for n, error in ((True, TypeError), (0.5, TypeError), (-1, ValueError),
+                                 (high, ValueError), (2**64 + 1, ValueError)):
+                    with self.subTest(fn=fn, n=n), self.assertRaises(error):
+                        fn(n)
+            self.assertEqual(self.shim.calls, [])
 
     def test_preflight_before_any_allocation(self):
         ctx = self.context()
         self.shim.calls.clear()
         for fn in (ctx.alloc_window, lambda n, **kw: ctx.register_window(0x100, n, **kw)):
-            for n in (-1, 0):
-                with self.assertRaises(ValueError):
+            for n, error in ((-1, ValueError), (0, ValueError), (2**64 + 16, ValueError),
+                             (True, TypeError), (1.5, TypeError)):
+                with self.assertRaises(error):
                     fn(n)
             for flag, error in (("bad", ValueError), ("default|bad", ValueError),
+                                (-1, ValueError), (2**31, ValueError),
                                 (True, TypeError), (None, TypeError)):
                 with self.assertRaises(error):
                     fn(16, flags=flag)
+        for ptr, error in ((True, TypeError), (0.5, TypeError), (ct.c_void_p(), ValueError),
+                           (0, ValueError), (-1, ValueError), (2**64 - 1, ValueError),
+                           (2**64 + 1, ValueError)):
+            with self.assertRaises(error):
+                ctx.register_window(ptr, 2)
+            with self.assertRaises(error):
+                rt.NcclWindow.from_raw(1, ptr, 2)
         self.assertEqual(self.shim.calls, [])
         self.assertEqual(rt._resolve_window_flags(" | default | gin_only | gin_only "), 4)
         self.assertEqual(rt._resolve_window_flags(123), 123)
@@ -267,6 +371,14 @@ class TestHostRuntime(unittest.TestCase):
         with self.assertRaisesRegex(Error, "ncclCommQueryProperties"):
             ctx.alloc_window(32)
         self.assertEqual(self.shim.ops, ["query_properties"])
+
+    def test_allocation_overflow_rolls_back_before_registration(self):
+        ctx = self.context()
+        with self.assertRaisesRegex(ValueError, "data_ptr"):
+            ctx.alloc_window(ct.c_size_t(-1).value)
+        self.assertEqual(self.shim.ops[-2:], ["mem_alloc", "mem_free"])
+        self.assertNotIn("window_register", self.shim.ops)
+        self.assertFalse(ctx._windows)
 
     def test_error_paths_never_free_unowned_memory(self):
         ctx = self.context()
@@ -302,9 +414,18 @@ class TestHostRuntime(unittest.TestCase):
             Context.from_existing_comm(100, rank=1, nranks=4)
         self.assertEqual(self.shim.ops.count("comm_destroy"), 1)
 
+    def test_invalid_lsa_dimensions_release_native_handles(self):
+        # The shim reports a two-rank LSA team inside a one-rank communicator.
+        with self.assertRaisesRegex(ValueError, "lsa_size"):
+            Context.init_rank(0, 1, UID)
+        self.assertEqual(self.shim.calls[-2:], [
+            ("dev_comm_destroy", 11, 22, 33), ("comm_destroy", 11),
+        ])
+
     def test_retry_partial_window_close(self):
         ctx = self.context()
         win = ctx.alloc_window(16)
+        stale = win.view((4,), "float32")
         self.shim.calls.clear()
         for op, error in (("window_deregister", "ncclCommWindowDeregister"), ("mem_free", "ncclMemFree")):
             self.shim.fail = {op: 4}
@@ -313,8 +434,16 @@ class TestHostRuntime(unittest.TestCase):
             self.assertFalse(ctx.is_closed or win.is_closed)
             self.assertIn(win, ctx._windows)
             self.assertNotIn("comm_destroy", self.shim.ops)
+            for fn in (lambda: win.device_handle, lambda: win.device_handle_int,
+                       lambda: win.data_ptr, lambda: win.peer_ptr(1),
+                       lambda: win.view((), "uint8"), win.__dlpack__, win.__enter__):
+                with self.assertRaisesRegex(Error, "closing"):
+                    fn()
+            with self.assertRaises(BufferError):
+                stale.__dlpack__()
         self.shim.fail.clear()
         ctx.close()
+        self.assertTrue(win.is_closed)
         self.assertEqual(self.shim.ops, ["window_deregister"] * 2 + ["mem_free"] * 2 +
                          ["dev_comm_destroy", "comm_destroy"])
 
@@ -360,10 +489,25 @@ class TestHostRuntime(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 ctx.require(replace(minimum, **{key: value}))
 
+    def test_require_custom_stride_and_exclusive_contexts(self):
+        cfg = Config.gin(contexts=1, signals=1, counters=0, gin_type="proxy",
+                         connection_type="custom_stride", gin_custom_stride=2)
+        exclusive = replace(cfg, gin_exclusive_contexts=True)
+        with self.context(config=cfg) as ctx:
+            ctx.require(cfg)
+            with self.assertRaisesRegex(ValueError, "gin_custom_stride"):
+                ctx.require(replace(cfg, gin_custom_stride=3))
+            with self.assertRaisesRegex(ValueError, "gin_exclusive_contexts"):
+                ctx.require(exclusive)
+        with self.context(config=exclusive) as ctx:
+            ctx.require(exclusive)
+            ctx.require(cfg)
+
     def test_raw_handles_and_closed_guards(self):
         with Context.from_raw(99, rank=1, nranks=3, cuda_dev=4) as ctx:
             self.assertEqual((ctx.lsa_rank, ctx.lsa_size, ctx.cuda_dev), (1, 3, 4))
-            ctx.require(Config.gin())
+            with self.assertRaisesRegex(Error, "from_raw"):
+                ctx.require(Config.gin())
             calls = (ctx.query_properties, ctx.shim_versions, lambda: ctx.alloc_window(1),
                      lambda: ctx.register_window(1, 2))
             for call in calls:
@@ -387,53 +531,84 @@ class TestBootstrap(unittest.TestCase):
         torch = types.ModuleType("torch")
         torch.distributed = dist
         dist.get_world_size.return_value = 4
-        dist.get_global_rank.return_value = 17
+        dist.get_rank.return_value = 0
+        dist.all_gather_object.side_effect = self.gather
+        self.peers = [(None, UID)] + [(None, None)] * 3
+        self.shim = Shim()
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}))
-        self.load = stack.enter_context(mock.patch.object(rt, "load_shim"))
-        self.uid = stack.enter_context(mock.patch.object(Context, "get_unique_id", return_value=UID))
-        self.init = stack.enter_context(mock.patch.object(Context, "init_rank"))
+        self.load = stack.enter_context(
+            mock.patch.object(rt, "compile_and_load_shim", return_value=self.shim.lib)
+        )
+
+    def gather(self, out, status, group):
+        rank = self.dist.get_rank.return_value
+        self.assertEqual(len(out), len(self.peers))
+        out[:] = self.peers
+        out[rank] = status
 
     def test_root_and_non_root_default_and_subgroup(self):
         for group in (None, object()):
             for rank in (0, 2):
-                self.uid.reset_mock()
-                self.init.reset_mock()
+                self.shim.calls.clear()
                 self.load.reset_mock()
+                self.dist.all_gather_object.reset_mock()
                 self.dist.get_rank.return_value = rank
-
-                def broadcast(box, src, group):
-                    self.assertEqual(src, 0 if group is None else 17)
-                    self.assertEqual(box, [UID if rank == 0 else b""])
-                    self.load.assert_called_once_with(cxx="compiler")
-                    box[0] = UID
-
-                self.dist.broadcast_object_list.side_effect = broadcast
                 cfg = Config.lsa()
-                out = Context.from_process_group(group, config=cfg, cxx="compiler")
-                self.assertIs(out, self.init.return_value)
-                self.assertEqual(self.uid.call_count, int(rank == 0))
-                self.init.assert_called_once_with(rank, 4, UID, config=cfg, cxx="compiler")
-                self.assertIs(self.dist.broadcast_object_list.call_args.kwargs["group"], group)
+                with Context.from_process_group(group, config=cfg, cxx="compiler") as ctx:
+                    self.assertEqual((ctx.rank, ctx.nranks, ctx.config), (rank, 4, cfg))
+                    self.load.assert_called_once()
+                    self.assertEqual(self.load.call_args.kwargs["cxx"], "compiler")
+                    self.assertEqual(self.shim.ops.count("get_unique_id"), int(rank == 0))
+                    self.assertEqual(self.shim.calls[-2][2:], (4, UID, rank))
+                    status = (None, UID if rank == 0 else None)
+                    self.dist.all_gather_object.assert_called_once_with(mock.ANY, status, group=group)
 
-    def test_uninitialized_or_preflight_failure_precedes_broadcast(self):
+    def test_uninitialized_group(self):
         self.dist.is_initialized.return_value = False
         with self.assertRaisesRegex(RuntimeError, "initialized"):
             Context.from_process_group()
         self.load.assert_not_called()
-        self.dist.is_initialized.return_value = True
-        cfg = mock.Mock()
-        cfg.to_c_struct.side_effect = ValueError("config")
-        with self.assertRaisesRegex(ValueError, "config"):
-            Context.from_process_group(config=cfg)
-        self.load.assert_not_called()
-        self.load.side_effect = Error("build")
-        with self.assertRaisesRegex(Error, "build"):
+        self.dist.all_gather_object.assert_not_called()
+
+    def test_reject_truncated_root_uid_before_native_init(self):
+        self.dist.get_rank.return_value = 1
+        self.peers[0] = (None, UID[:-1])
+        with self.assertRaisesRegex(ValueError, "128 bytes"):
             Context.from_process_group()
-        self.dist.broadcast_object_list.assert_not_called()
-        self.init.assert_not_called()
-        self.uid.assert_not_called()
+        self.assertEqual(self.shim.ops, [])
+
+    def test_local_preflight_or_uid_failure_is_shared_before_init(self):
+        cfg = mock.Mock()
+        cfg.to_c_struct.side_effect = ValueError("bad config")
+        for rank, config, build_error, expected in (
+            (2, cfg, None, "bad config"),
+            (1, None, D.common.ShimBuildError("no compiler"), "no compiler"),
+            (0, None, None, "ncclGetUniqueId"),
+        ):
+            self.dist.get_rank.return_value = rank
+            self.dist.all_gather_object.reset_mock()
+            self.load.side_effect = build_error
+            self.shim.fail["get_unique_id"] = 5
+            pattern = f"rank {rank}: .*{expected}"
+            with self.subTest(rank=rank), self.assertRaisesRegex(Error, pattern) as cm:
+                Context.from_process_group(config=config)
+            self.assertIsNotNone(cm.exception.__cause__)
+            self.dist.all_gather_object.assert_called_once()
+            error, uid = self.dist.all_gather_object.call_args.args[1]
+            self.assertIn(expected, error)
+            self.assertIsNone(uid)
+        self.assertEqual(self.shim.ops, ["get_unique_id"])
+
+    def test_peers_observe_failed_root_or_non_root_without_entering_nccl(self):
+        for rank, failed, reason in ((2, 0, "ncclGetUniqueId"), (0, 3, "build failed")):
+            self.dist.get_rank.return_value = rank
+            self.peers[failed] = (reason, None)
+            with self.assertRaisesRegex(Error, f"rank {failed}: {reason}"):
+                Context.from_process_group()
+            self.assertNotIn("comm_init_rank", self.shim.ops)
+            self.peers[failed] = (None, UID if failed == 0 else None)
 
 
 class TestShimBinding(unittest.TestCase):

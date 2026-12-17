@@ -177,12 +177,15 @@ class TestHostShim(unittest.TestCase):
         loaded.start()
 
     def test_pointer_conversions(self):
+        limit = 1 << (8 * ctypes.sizeof(ctypes.c_void_p))
         for convert in (shim.as_ptr_int, shim.as_void_p):
             for x in (False, True, None, "0", 1.2):
                 with self.assertRaises(TypeError):
                     convert(x)
-            with self.assertRaises(ValueError):
-                convert(-1)
+            for x in (-1, limit, limit + 1):
+                with self.assertRaises(ValueError):
+                    convert(x)
+            self.assertEqual(shim.as_ptr_int(convert(limit - 1)), limit - 1)
         self.assertEqual(shim.as_ptr_int(ctypes.c_void_p()), 0)
         p = ctypes.c_void_p(2**40 + 9)
         self.assertIs(shim.as_void_p(p), p)
@@ -202,6 +205,16 @@ class TestHostShim(unittest.TestCase):
             ])
             self.assertEqual(shim.build_cpp_shim_command(cxx="other", **opts)[0], "other")
 
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_compiler_fallback_order(self):
+        opts = dict(source_path=self.src, output_path="out.so")
+        with mock.patch.object(shim.shutil, "which", return_value="/bin/g++") as which:
+            self.assertEqual(shim.build_cpp_shim_command(**opts)[0], "/bin/g++")
+            which.assert_called_once_with("g++")
+        with mock.patch.object(shim.shutil, "which", side_effect=[None, "/bin/clang++"]) as which:
+            self.assertEqual(shim.build_cpp_shim_command(**opts)[0], "/bin/clang++")
+            self.assertEqual(which.call_args_list, [mock.call("g++"), mock.call("clang++")])
+
     def test_compiler_source_link_and_environment_fingerprints(self):
         compiler = self.root / "mock++"
         compiler.write_text("version one")
@@ -219,7 +232,8 @@ class TestHostShim(unittest.TestCase):
         self.assertEqual(len({first, key(env="two"), key("-O3"), key("-lfoo"),
                               key("-la", "-lb"), key("-lb", "-la")}), 6)
         for path in (compiler, self.src, *(self.root / name for name in (
-                *shim._TRACKED_DEPENDENCY_HEADERS, "libnccl.so", "libnccl.so.2", "libcudart.so"))):
+                *shim._TRACKED_DEPENDENCY_HEADERS, "libnccl.so", "libnccl.so.2", "libnccl.so.2.32.7",
+                "libcudart.so", "libcudart.so.12", "libcudart.so.13"))):
             path.parent.mkdir(parents=True, exist_ok=True)
             before = key()
             with path.open("ab") as f:

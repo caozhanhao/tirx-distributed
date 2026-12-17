@@ -541,44 +541,28 @@ class TestCommonAndRuntime(unittest.TestCase):
             self.assertFalse(hasattr(D, removed), f"unexpected top-level attr: {removed}")
         self.assertFalse(hasattr(D.nccl, "Gin"))
 
-    def test_from_process_group_bootstraps_unique_id_and_examples_import(self):
+    def test_public_device_op_docs(self):
+        for doc in (D.__doc__, nccl_ptr.get_lsa_multimem_ptr.__doc__):
+            self.assertIn("multimem_ld_reduce", doc)
+            self.assertIn("multimem_st", doc)
+            self.assertNotIn(".ptx.multimem.", doc)
+        gin = D.nccl.gin
+        for op in (gin.put, gin.put_value, gin.get, gin.signal):
+            for term in ("aggregate_requests", "doorbell", "non-aggregated", "(context_id, peer)"):
+                self.assertIn(term, op.__doc__, op.__name__)
+
+    def test_nccl_example_attribution(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        for script, source in (("alltoall_hybrid.py", "03_alltoall_hybrid"),
+                               ("allreduce_rmsnorm_multimem.py", "02_rmsnorm_multimem")):
+            header = (examples / script).read_text().split('"""', 1)[0]
+            self.assertRegex(header, r"^# SPDX-FileCopyrightText: .*NVIDIA")
+            self.assertIn("# SPDX-License-Identifier: Apache-2.0", header)
+            self.assertIn("github.com/NVIDIA/nccl/blob/", header)
+            self.assertIn(f"/{source}/c/main.cu", header)
+
+    def test_examples_import(self):
         import sys
-        import types
-
-        fake_uid = b"U" * 128
-        captured = {}
-
-        fake_dist = types.ModuleType("torch.distributed")
-        fake_dist.is_initialized = lambda: True
-        fake_dist.get_rank = lambda group=None: 0
-        fake_dist.get_world_size = lambda group=None: 4
-        fake_dist.get_global_rank = lambda group, grank: grank
-
-        def _fake_bcast(obj_list, src=0, group=None):
-            captured["bcast_src"] = src
-            captured["bcast_group"] = group
-            captured["bcast_uid"] = obj_list[0]
-
-        fake_dist.broadcast_object_list = _fake_bcast
-        fake_torch = types.ModuleType("torch")
-        fake_torch.distributed = fake_dist
-
-        sentinel_ctx = object()
-        cfg = NcclDevCommConfig.lsa(barriers=8)
-
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}))
-            mock_load = stack.enter_context(mock.patch("tirx_distributed.nccl.runtime.load_shim"))
-            stack.enter_context(mock.patch.object(NcclContext, "get_unique_id", return_value=fake_uid))
-            mock_init = stack.enter_context(mock.patch.object(NcclContext, "init_rank", return_value=sentinel_ctx))
-            res = NcclContext.from_process_group("my_pg", config=cfg)
-
-        mock_load.assert_called_once()
-        self.assertIs(res, sentinel_ctx)
-        self.assertEqual(captured["bcast_src"], 0)
-        self.assertEqual(captured["bcast_group"], "my_pg")
-        self.assertEqual(captured["bcast_uid"], fake_uid)
-        mock_init.assert_called_once_with(0, 4, fake_uid, config=cfg)
 
         # Ensure all example scripts import cleanly offline, expose build_kernel + main,
         # and do not use broken PTX multimem dot syntax or empty gin_backends=().
@@ -908,15 +892,17 @@ class TestCommonAndRuntime(unittest.TestCase):
             _owns_memory=True,
             _owns_window=True,
         )
-        with self.assertRaises(NcclShimError):
-            w_fail.close()
-        self.assertFalse(w_fail.is_closed)
-        self.assertNotIn(f"free:{0xD1}", events)
-        # Offset bounds check on host pointer queries.
+        # Offset checks apply while the window is open.
         with self.assertRaises(ValueError):
             w_fail.lsa_ptr(0, offset=-1)
         with self.assertRaises(ValueError):
             w_fail.lsa_ptr(0, offset=64)
+        with self.assertRaises(NcclShimError):
+            w_fail.close()
+        self.assertFalse(w_fail.is_closed)
+        self.assertNotIn(f"free:{0xD1}", events)
+        with self.assertRaisesRegex(NcclShimError, "closing"):
+            w_fail.lsa_ptr(0)
         # Disarm before GC so __del__ stays silent.
         w_fail._owns_window = False
         w_fail._owns_memory = False

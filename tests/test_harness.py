@@ -87,6 +87,24 @@ class TestDistributedFixture(unittest.TestCase):
         callback(*args)
         self.dist.destroy_process_group.assert_called_once_with()
 
+    def test_examples_bind_before_group_init_and_destroy_on_error(self):
+        with mock.patch.object(sys, "path", [str(ROOT), *sys.path]):
+            from examples._common import torch_dist
+
+        events = []
+        self.torch.cuda.set_device.side_effect = lambda device: events.append(device)
+        self.dist.init_process_group.side_effect = lambda backend: events.append(backend)
+        self.dist.destroy_process_group.side_effect = lambda: events.append("destroy")
+        with self.assertRaisesRegex(RuntimeError, "launch"):
+            with torch_dist() as group:
+                self.assertEqual(group, (2, 3, self.dist.group.WORLD))
+                raise RuntimeError("launch")
+        self.assertEqual(events, [1, "nccl", "destroy"])
+        self.torch.cuda.is_available.return_value = False
+        with torch_dist(backend="gloo"):
+            pass
+        self.torch.cuda.set_device.assert_called_once_with(1)
+
     def test_external_group_and_replaced_group_are_never_destroyed(self):
         self.dist.is_initialized.return_value = True
         self.dist.get_world_size.return_value = 2

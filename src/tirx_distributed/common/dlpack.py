@@ -4,11 +4,10 @@ Implements the standard DLPack ``DLManagedTensor`` C ABI (``dlpack.h``) and
 Python ``__dlpack__`` / ``__dlpack_device__`` protocol without depending on
 PyTorch or ``python3-dev``.
 
-To make capsule destruction and consumer tensor deletion safe under every
-CPython corner case (consumer rejecting a capsule while an exception is already
-pending in C, C++ background-thread deleters without the GIL, interpreter
-shutdown), capsule creation and destruction run through a tiny header-free
-``dlpack_shim.cpp`` compiled on demand via :mod:`tirx_distributed.common.shim`.
+The header-free ``dlpack_shim.cpp`` preserves pending CPython exceptions on
+capsule rejection and acquires the GIL for foreign-thread deleters. Release
+exports before interpreter shutdown. The shim is compiled on demand via
+:mod:`tirx_distributed.common.shim`.
 """
 
 from __future__ import annotations
@@ -167,7 +166,7 @@ class _ExportLease:
             pass
 
 
-# Native C trampoline (exception-safe, GIL-safe, shutdown-safe)
+# Native C trampoline for capsule creation and deletion
 _NATIVE_CREATE_CAPSULE = None
 _NATIVE_INIT_LOCK = threading.Lock()
 

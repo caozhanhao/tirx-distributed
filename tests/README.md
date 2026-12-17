@@ -11,8 +11,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The offline cases use the standard library. Native compilation tests use
-`g++` or `clang++` and temporary cache directories. They skip if neither
-compiler is available. The CUDA specialization matrix checks the Python
+`CXX`, then `g++` or `clang++`, and temporary cache directories. They skip
+if no compiler is configured or found. The CUDA specialization matrix checks the Python
 emitters and their ABI projections without invoking a CUDA compiler.
 
 ## CUDA source generation
@@ -31,8 +31,11 @@ Compilation against NCCL headers and device execution still need a CUDA host.
 
 ## Multi-GPU
 
-Use a matching NCCL 2.32 installation, NVCC, CUDA PyTorch with Gloo, and
-one visible GPU per local rank. Leave TIRx fallback mode unset. For example,
+Use the [GPU toolchain](../README.md#requirements--install), CUDA PyTorch with
+Gloo, and one visible GPU per local rank. Leave TIRx fallback mode unset.
+GDAKI needs a compatible GPU-initiated RDMA path. Proxy tests require the NCCL
+proxy transport and a supported network. LSA peer tests need at least two
+mapped ranks per team. NVLS tests also need multicast support on every rank.
 
 ```sh
 TIRX_DISTRIBUTED_RUN_GPU_TESTS=1 \
@@ -53,8 +56,11 @@ one indexed signal even if the kernel sends no notifications. The IB
 proxy uses the signal buffer's registration for the GET visibility flush.
 With no signals or GIN barriers the registration can be absent, causing
 a crash in `ncclRmaIbProxyIFlush`. The runtime reserves this slot for
-proxy and automatic backend selection when needed. The explicit GET
-test requests zero signals and checks the effective count before launch.
+proxy and automatic backend selection when needed. The explicit GET test
+requests zero signals and checks the registration before launch.
+`ctx.gin_signal_count` counts usable indexed slots, including this extra
+slot when provisioned. `ctx.gin_signal_pool_size` also counts NCCL's private
+barrier slots and is for diagnostics only.
 
 Each rank uses the next rank as its ring destination and receives from its
 predecessor. Topology-dependent skips are coordinated across ranks. A single

@@ -66,7 +66,7 @@ class TestRequirements(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "world_gin_barrier_count"):
             Config.gin(connection_type="rail", world_barriers=1)
         for key in ("gin_context_count", "gin_signal_count", "gin_counter_count",
-                    "world_gin_barrier_count", "rail_gin_barrier_count"):
+                    "world_gin_barrier_count", "rail_gin_barrier_count", "barrier_count"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "GIN resources"):
                 replace(Config.lsa(), **{key: 1})
 

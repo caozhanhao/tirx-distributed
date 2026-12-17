@@ -16,8 +16,9 @@
 //
 // This trampoline saves/restores the pending exception via ``PyErr_Fetch`` /
 // ``PyErr_Restore``, acquires the GIL via ``PyGILState_Ensure`` /
-// ``PyGILState_Release``, guards interpreter shutdown via ``Py_IsInitialized``,
-// and owns the export lease directly as a ``PyObject*`` reference.
+// ``PyGILState_Release``, and owns the export lease as a ``PyObject*`` reference.
+// Checking ``Py_IsInitialized()`` skips cleanup after shutdown; consumers
+// should release tensors before interpreter finalization starts.
 
 #include <cstddef>
 #include <cstdint>

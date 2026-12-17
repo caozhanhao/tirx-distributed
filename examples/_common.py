@@ -20,14 +20,15 @@ def detect_cuda_arch() -> str:
 
 @contextmanager
 def torch_dist(backend: str = "nccl"):
-    """Initialize ``torch.distributed``, bind ``LOCAL_RANK``, and yield ``(rank, world, group)``."""
+    """Bind ``LOCAL_RANK``, initialize ``torch.distributed``, and yield ``(rank, world, group)``."""
     import torch
     import torch.distributed as dist
 
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
     dist.init_process_group(backend=backend)
     try:
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.cuda.set_device(local_rank)
         yield dist.get_rank(), dist.get_world_size(), dist.group.WORLD
     finally:
         dist.destroy_process_group()

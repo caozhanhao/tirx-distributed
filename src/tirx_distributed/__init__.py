@@ -10,13 +10,13 @@ exposes direct, first-class TIRx bindings per communication library:
 * :mod:`tirx_distributed.nccl` — NVIDIA NCCL Device API bindings:
   - ``D.nccl.gin.*`` (GPU-Initiated Networking RDMA puts/gets/signals/counters)
   - ``D.nccl.get_{local,lsa,peer,lsa_multimem}_ptr`` (pure NVLink/MNNVL & NVLS
-    multicast pointer lookups feeding ``txl.ptx.ld/st.global`` and
-    ``txl.ptx.multimem.*``)
+    multicast pointer lookups feeding ``txl.ptx.ld.global_``, ``txl.ptx.st.global_``,
+    ``T.ptx.multimem_ld_reduce`` and ``T.ptx.multimem_st``)
   - ``D.nccl.barrier.{lsa_sync,gin_sync,sync}`` (one-shot LSA / GIN / hybrid barriers)
   - ``D.nccl.backend_config(...)`` + on-demand compiled host shim
     (``D.nccl.NcclContext`` / ``D.nccl.NcclWindow``)
 * Kernels compile directly with stock ``txl.Kernel.compile()`` or
-  ``tvm_tirx.tirx.compile(...)``.
+  ``tvm_tirx.compile(...)``.
 """
 
 from __future__ import annotations

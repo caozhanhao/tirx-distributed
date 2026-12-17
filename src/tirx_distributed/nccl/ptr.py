@@ -206,7 +206,7 @@ def get_peer_ptr(win, offset, peer):
 
 
 def get_lsa_multimem_ptr(win, offset, ctx):
-    """Return NVLS multicast address ``ncclGetLsaMultimemPointer(win, offset, comm)`` for ``T.ptx.multimem.*``."""
+    """Return the NVLS multicast address for ``T.ptx.multimem_ld_reduce`` / ``T.ptx.multimem_st``."""
     call = make_op_call(
         "dist.nccl.get_lsa_multimem_ptr",
         [win, to_tir_expr(offset, "uint64"), ctx],

@@ -3,17 +3,18 @@
 Out-of-tree GPU communication bindings for [TVM TIRx](https://github.com/apache/tvm-tirx). Currently supports the NVIDIA NCCL 2.32+ Device API.
 
 > [!NOTE]
-> **Experimental (`D.mooncake`)**: An early prototype of [Mooncake](https://github.com/kvcache-ai/Mooncake) Device API bindings — including elastic collective and simplified MoE EP PoCs — is available on the [`exp/mooncake`](https://github.com/caozhanhao/tirx-distributed/tree/exp/mooncake) branch, targeting [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
+> **Experimental (`D.mooncake`)**: An early prototype of [Mooncake](https://github.com/kvcache-ai/Mooncake) Device API bindings — including [elastic collective](https://github.com/caozhanhao/tirx-distributed/blob/exp/mooncake/examples/mooncake/allreduce_elastic.py) and [simplified elastic MoE dispatch/combine](https://github.com/caozhanhao/tirx-distributed/blob/exp/mooncake/examples/mooncake/moe_ep_elastic.py) PoCs — is available on the [`exp/mooncake`](https://github.com/caozhanhao/tirx-distributed/tree/exp/mooncake) branch, targeting [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
 
 ## Requirements & Install
 
-- Python >= 3.10
+- Python >= 3.10, Linux, C++17 host compiler (`CXX`, `g++`, or `clang++`)
 - `apache-tvm-tirx`, `apache-tvm-ffi`
-- CUDA 12.8+ and NVIDIA NCCL 2.32+
+- CUDA 12.8+ (NVCC) and NVIDIA NCCL 2.32+ (`nccl_device.h` + matching `libnccl.so.2`)
 - Optional: PyTorch (examples and GPU tests), `tirx-kernels` (`@txl.kernel` example)
 
 ```bash
-pip install -e .
+pip install -e .                  # Base package (zero runtime dependencies)
+pip install -e '.[tirx,examples]' # Include TIRx, FFI, PyTorch, and tirx-kernels
 ```
 
 ## API Overview
@@ -29,10 +30,9 @@ pip install -e .
 
 ## Example: Hybrid All-to-All
 
-Intra-node peers copy over NVLink (LSA) while remote peers transfer over GIN:
+Intra-node peers copy over NVLink (LSA) while remote peers transfer over GIN. See [examples/alltoall_hybrid.py](examples/alltoall_hybrid.py) for the complete host setup, window allocation, and runnable `torchrun` script:
 
 ```python
-import torch, tvm_ffi, tvm_tirx
 from tvm_tirx.script import tirx as T
 import tirx_distributed as D
 
@@ -45,7 +45,8 @@ def build_alltoall(backend_config, num_ctas=16, block_size=256):
         rank: T.int32, nranks: T.int32, lsa_rank: T.int32, lsa_size: T.int32, chunk_vec4: T.int64,
     ):
         T.device_entry(launch=T.cuda.LaunchConfig(grid=num_ctas, block=block_size), backend_config=backend_config)
-        cta, tid = T.cuda.block_idx("x"), T.cuda.thread_idx("x")
+        cta = T.cuda.block_idx("x")
+        tid = T.cuda.thread_idx("x")
         gid = cta * block_size + tid
 
         # Partition world ranks into intra-node LSA [start_lsa, start_lsa + lsa_size) and `num_remote` peers outside it.
@@ -65,8 +66,8 @@ def build_alltoall(backend_config, num_ctas=16, block_size=256):
             for pi in range(T.ceildiv(num_remote, block_size)):
                 r = tid + pi * block_size
                 if r < num_remote:
-                    # Map compact remote index [0, num_remote) -> world rank, skipping our LSA range.
-                    peer = T.if_then_else(r < start_lsa, r, r + lsa_size)
+                    # Start just past the local LSA team and wrap at the end of the world.
+                    peer = (start_lsa + lsa_size + r) % nranks
                     # Push local send_win[peer] -> peer's recv_win[rank] and increment peer's signal 0 on landing.
                     D.nccl.gin.put(
                         ctx, peer, recv_win, dst_base, send_win, peer * chunk_bytes, chunk_bytes,
@@ -94,27 +95,6 @@ def build_alltoall(backend_config, num_ctas=16, block_size=256):
         # Hierarchical world barrier (LSA + rail GIN) publishes NVLink writes; fence="none" since GIN already flushed.
         D.nccl.barrier.sync(ctx, cta, team="world", coop="cta", sharing="gpu", memory_order="acq_rel", fence="none")
     return alltoall_hybrid
-
-# Host setup: allocate 1 GIN context, 1 signal slot, and 1 hybrid barrier slot per CTA.
-num_ctas, block_size = 16, 256
-cfg = D.nccl.NcclDevCommConfig.gin(contexts=1, signals=1, hybrid_barriers=num_ctas)
-with D.nccl.NcclContext.from_process_group(group, config=cfg) as ctx:
-    # Compile directly with stock tvm_tirx (backend_config injects NCCL headers, C++17, and active GIN macros).
-    exe = tvm_tirx.compile(build_alltoall(ctx.backend_config(arch="sm_90a"), num_ctas, block_size), target="cuda")
-    # Allocate collective symmetric windows and expose them to PyTorch zero-copy via DLPack.
-    with ctx.alloc_window(total_bytes, flags="coll_symmetric") as send_win, \
-         ctx.alloc_window(total_bytes, flags="coll_symmetric") as recv_win:
-        send = torch.from_dlpack(send_win.view(shape, torch.bfloat16))
-        recv = torch.from_dlpack(recv_win.view(shape, torch.bfloat16))
-        try:
-            torch.randn(shape, dtype=torch.bfloat16, device="cuda", out=send)
-            # Launch on PyTorch's current CUDA stream so prior PyTorch ops are ordered before the kernel.
-            with tvm_ffi.use_torch_stream(torch.cuda.stream(torch.cuda.current_stream())):
-                exe(ctx.device_ptr, send_win.device_handle, recv_win.device_handle,
-                    ctx.rank, ctx.nranks, ctx.lsa_rank, ctx.lsa_size, chunk_bytes // 16)
-        finally:
-            # Release PyTorch DLPack leases before exiting `with` closes the underlying NCCL windows.
-            del send, recv
 ```
 
 ## Running Examples & Tests

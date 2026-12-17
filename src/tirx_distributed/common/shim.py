@@ -28,13 +28,21 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX
     _fcntl = None
 
+_POINTER_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_void_p))) - 1
 _SHIM_CACHE_SCHEMA_VERSION = "v2"
 _TRACKED_DEPENDENCY_HEADERS: tuple[str, ...] = (
     "nccl.h",
     "nccl_device.h",
     "nccl_device/host.h",
     "nccl_device/core.h",
+    "nccl_device/comm.h",
+    "nccl_device/net_device.h",
+    "nccl_device/impl/comm__types.h",
+    "nccl_device/impl/core__types.h",
+    "nccl_device/impl/lsa_barrier__types.h",
+    "nccl_device/impl/gin_barrier__types.h",
     "cuda_runtime.h",
+    "cuda_runtime_api.h",
     "cuda.h",
 )
 
@@ -43,26 +51,27 @@ class ShimBuildError(RuntimeError):
     """Raised when on-demand compilation of a host C++ shim fails."""
 
 
+def checked_int(name: str, value: int, maximum: int, *, minimum: int = 0) -> int:
+    """Check an integer before ctypes can silently narrow it."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be int, got {type(value).__name__}")
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be in [{minimum}, {maximum}], got {value}")
+    return value
+
+
 def as_void_p(ptr: ctypes.c_void_p | int) -> ctypes.c_void_p:
     """Coerce an integer address or ``ctypes.c_void_p`` into ``ctypes.c_void_p``."""
     if isinstance(ptr, ctypes.c_void_p):
         return ptr
-    if isinstance(ptr, int) and not isinstance(ptr, bool):
-        if ptr < 0:
-            raise ValueError(f"pointer address must be non-negative, got {ptr}")
-        return ctypes.c_void_p(ptr)
-    raise TypeError(f"expected ctypes.c_void_p or int, got {type(ptr).__name__}")
+    return ctypes.c_void_p(as_ptr_int(ptr))
 
 
 def as_ptr_int(ptr: ctypes.c_void_p | int) -> int:
-    """Return the raw 64-bit integer address of a pointer."""
+    """Return the integer address of a native pointer."""
     if isinstance(ptr, ctypes.c_void_p):
         return int(ptr.value or 0)
-    if isinstance(ptr, int) and not isinstance(ptr, bool):
-        if ptr < 0:
-            raise ValueError(f"pointer address must be non-negative, got {ptr}")
-        return ptr
-    raise TypeError(f"expected ctypes.c_void_p or int, got {type(ptr).__name__}")
+    return checked_int("pointer address", ptr, _POINTER_MAX)
 
 
 _LOADED_LIBS: dict[Path, ctypes.CDLL] = {}
@@ -78,6 +87,11 @@ def default_cache_dir(cache_dir: str | os.PathLike[str] | None = None) -> Path:
     return Path.home() / ".cache" / "tirx-distributed"
 
 
+def find_cxx() -> str | None:
+    """Honor the configured host compiler before probing the search path."""
+    return os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+
+
 def build_cpp_shim_command(
     *,
     source_path: str | os.PathLike[str],
@@ -90,7 +104,7 @@ def build_cpp_shim_command(
     std: str = "c++17",
 ) -> list[str]:
     """Build the C++ shared-library compile command (pure helper, offline testable)."""
-    compiler = cxx or os.environ.get("CXX") or shutil.which("g++") or "g++"
+    compiler = cxx or find_cxx() or "g++"
     cmd = [
         compiler,
         "-O2",
@@ -141,9 +155,10 @@ def _dependency_fingerprints(
                 fps.append(f"hdr:{rel}={fp}")
     for lib_dir in lib_dirs:
         lib_path = Path(lib_dir)
-        for cand_name in ("libnccl.so", "libnccl.so.2", "libcudart.so"):
-            if (fp := _stat_fingerprint(lib_path / cand_name)) is not None:
-                fps.append(f"lib:{cand_name}={fp}")
+        for pattern in ("libnccl.so*", "libcudart.so*"):
+            for candidate in sorted(lib_path.glob(pattern)):
+                if (fp := _stat_fingerprint(candidate)) is not None:
+                    fps.append(f"lib:{candidate.name}={fp}")
     return fps
 
 
@@ -231,7 +246,7 @@ def compile_and_load_shim(
                         lib_dirs=lib_dirs,
                         libs=libs,
                         extra_flags=extra_flags,
-                        cxx=cxx,
+                        cxx=probe_cmd[0],
                         std=std,
                     )
                     try:

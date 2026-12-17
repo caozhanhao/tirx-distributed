@@ -5,13 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tirx-distributed"
 version = "0.1.0"
-description = "Out-of-tree TIRx bindings and build/codegen infrastructure for GPU communication libraries (first binding: NCCL GIN)"
+description = "Out-of-tree GPU communication bindings for TVM TIRx"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = []
 
 [project.optional-dependencies]
+tirx = ["apache-tvm-tirx", "apache-tvm-ffi"]
+examples = ["torch", "tirx-kernels"]
 dev = ["pytest>=7"]
 
 [tool.setuptools.packages.find]

@@ -1,7 +1,6 @@
 """Shared checkout and native-test setup. No framework or compiler required at import."""
 
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -15,7 +14,7 @@ if str(ROOT / "src") not in sys.path:
 
 import tirx_distributed as D  # noqa: E402
 
-CXX = shutil.which("g++") or shutil.which("clang++")
+CXX = D.common.shim.find_cxx()
 
 
 @contextmanager

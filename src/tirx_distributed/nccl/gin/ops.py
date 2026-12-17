@@ -553,7 +553,12 @@ def get(
     opt_flags: OptFlags | Iterable[OptFlag] = "default",
     segment: Segment = "device",
 ):
-    """Direct binding for ``ncclGin::get`` (matches ``gin.h`` order: remote first, local second)."""
+    """Direct binding for ``ncclGin::get`` (remote first, local second).
+
+    Warning: setting ``opt_flags="aggregate_requests"`` skips NIC doorbell
+    ringing on GDAKI. Issue a non-aggregated request on the same
+    ``(context_id, peer)`` QP before flushing or waiting for completion.
+    """
     team = normalize_choice(team, TEAM_MAP, "team")
     coop = normalize_choice(coop, COOP_MAP, "coop")
     sharing = normalize_choice(sharing, SHARING_MAP, "sharing")

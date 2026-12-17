@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from NVIDIA NCCL:
+# https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/examples/06_device_api/03_alltoall_hybrid/c/main.cu
+# Rewritten in TIRx with a single GIN producer CTA and vectorized LSA copies.
+
 """Hierarchical Hybrid All-to-All: intra-node LSA + inter-node GIN (``@T.function``, 0 PTX).
 
 Minimal end-to-end communication example (TIRx port of NCCL ``06_device_api/03_alltoall_hybrid``):
@@ -57,7 +64,6 @@ def build_kernel(
         gid = cta * block_size + tid
 
         start_lsa = world_rank - lsa_rank
-        end_lsa = start_lsa + lsa_size
         num_remote = world_size - lsa_size
         chunk_bytes = T.cast(chunk_vec4, "uint64") * 16
         dst_base = world_rank * chunk_bytes
@@ -78,28 +84,10 @@ def build_kernel(
 
         # 1. Remote peers (outside our LSA domain): RDMA GIN put on CTA 0.
         if cta == 0:
-            for pi in range(T.ceildiv(start_lsa, block_size)):
-                peer = tid + pi * block_size
-                if peer < start_lsa:
-                    D.nccl.gin.put(
-                        ctx,
-                        peer,
-                        recv_win,
-                        dst_base,
-                        send_win,
-                        peer * chunk_bytes,
-                        chunk_bytes,
-                        context_id=0,
-                        team="world",
-                        coop="thread",
-                        sharing="gpu",
-                        remote_action="weak_signal_inc",
-                        signal_id=0,
-                    )
-
-            for pi in range(T.ceildiv(world_size - end_lsa, block_size)):
-                peer = end_lsa + tid + pi * block_size
-                if peer < world_size:
+            for pi in range(T.ceildiv(num_remote, block_size)):
+                r = tid + pi * block_size
+                if r < num_remote:
+                    peer = (start_lsa + lsa_size + r) % world_size
                     D.nccl.gin.put(
                         ctx,
                         peer,
@@ -231,7 +219,10 @@ def main() -> None:
                                 f"remote={world_size - ctx.lsa_size}, shape={shape}, gin={ctx.gin_backend}"
                             )
                     finally:
-                        del send, recv
+                        try:
+                            torch.cuda.synchronize()
+                        finally:
+                            del send, recv
 
 
 if __name__ == "__main__":

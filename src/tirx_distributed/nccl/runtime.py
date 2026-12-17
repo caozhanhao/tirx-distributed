@@ -26,6 +26,7 @@ from tirx_distributed.common.shim import (
     as_ptr_int,
     as_void_p,
     build_cpp_shim_command,
+    checked_int,
     compile_and_load_shim,
 )
 
@@ -44,6 +45,7 @@ WindowFlag = Literal["default", "coll_symmetric", "strict_ordering", "gin_only"]
 
 _NCCL_UNIQUE_ID_BYTES = 128
 _INT32_MAX = (1 << 31) - 1
+_SIZE_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
 # Values match nccl_device/core.h (ncclGinConnectionType_t, ncclGinType_t) and nccl.h (NCCL_WIN_*).
 _GIN_CONNECTION_TYPE_MAP: dict[str, int] = {
@@ -136,6 +138,23 @@ def _check_nonneg_int32(name: str, value: int) -> None:
         raise ValueError(f"{name} must be an int in [0, {_INT32_MAX}], got {value!r}")
 
 
+def _check_ranks(rank: int, nranks: int) -> None:
+    checked_int("nranks", nranks, _INT32_MAX, minimum=1)
+    checked_int("rank", rank, nranks - 1)
+
+
+def _check_unique_id(unique_id: bytes) -> None:
+    if not isinstance(unique_id, bytes):
+        raise TypeError("unique_id must be bytes")
+    if len(unique_id) != _NCCL_UNIQUE_ID_BYTES:
+        raise ValueError(f"unique_id must be {_NCCL_UNIQUE_ID_BYTES} bytes, got {len(unique_id)}")
+
+
+def _window_address(data_ptr: ctypes.c_void_p | int, nbytes: int) -> int:
+    checked_int("nbytes", nbytes, _SIZE_MAX, minimum=1)
+    return checked_int("data_ptr", as_ptr_int(data_ptr), _SIZE_MAX - nbytes + 1, minimum=1)
+
+
 @dataclass(frozen=True)
 class NcclDevCommConfig:
     """Host-side resource requirements for ``ncclDevCommCreate`` (LSA + Multimem + Barriers + GIN).
@@ -145,8 +164,9 @@ class NcclDevCommConfig:
     ``gin_force_enable`` defaults to ``False`` (deprecated in NCCL 2.32 because it
     silently overrides ``gin_connection_type`` to ``"full"``); express connectivity
     directly via ``gin_connection_type``. A proxy or auto-selected GIN backend
-    may need one internal signal even when the caller requests zero, for
-    visibility of completed GETs. The context reports the effective count.
+    may need a signal registration for GET visibility even when the caller
+    requests zero. The runtime adds an indexed slot only if no GIN barrier
+    already supplies the registration.
     """
 
     # LSA / Multimem / Barriers
@@ -209,6 +229,7 @@ class NcclDevCommConfig:
             )
         gin_requested = (
             self.gin_context_count > 0
+            or self.barrier_count > 0
             or self.gin_signal_count > 0
             or self.gin_counter_count > 0
             or self.rail_gin_barrier_count > 0
@@ -450,6 +471,25 @@ def _bind_shim_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _requested_user_signals(config: NcclDevCommConfig) -> int:
+    # Workaround for NCCL 2.32.7 proxy GET flush: ncclRmaIbProxyIFlush uses the
+    # signal buffer's IB registration (signalsGinHandle) and dereferences NULL if
+    # no signals were allocated. Reserve 1 indexed signal when proxy may be
+    # selected (gin_type="proxy", or "auto"/"none" which lets NCCL pick) unless
+    # a GIN barrier already allocates internal signals and registers that buffer.
+    if (
+        config.gin_connection_type != "none"
+        and config.gin_type in ("proxy", "auto", "none")
+        and not (
+            config.barrier_count
+            or config.world_gin_barrier_count
+            or config.rail_gin_barrier_count
+        )
+    ):
+        return max(1, config.gin_signal_count)
+    return config.gin_signal_count
+
+
 def load_shim(
     *,
     nccl_include: str | os.PathLike[str] | None = None,
@@ -458,16 +498,18 @@ def load_shim(
     cuda_lib_dir: str | os.PathLike[str] | None = None,
     cxx: str | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
-) -> ctypes.CDLL:
-    """Compile (if not cached) and load ``libtirx_dist_nccl_shim.so``."""
+) -> tuple[ctypes.CDLL, Path | None]:
+    """Compile (if not cached) and load ``libtirx_dist_nccl_shim.so``, returning ``(lib, nccl_include)``."""
+    n_inc, n_lib = discover_nccl_paths(nccl_include, nccl_lib_dir)
+    resolved_inc = n_inc.resolve() if n_inc is not None else None
     inc_dirs, lib_dirs, libs = _resolve_shim_dirs(
-        nccl_include=nccl_include,
-        nccl_lib_dir=nccl_lib_dir,
+        nccl_include=resolved_inc,
+        nccl_lib_dir=n_lib,
         cuda_include=cuda_include,
         cuda_lib_dir=cuda_lib_dir,
     )
     try:
-        return compile_and_load_shim(
+        lib = compile_and_load_shim(
             name="tirx_dist_nccl_shim",
             source_path=shim_source_path(),
             include_dirs=inc_dirs,
@@ -479,6 +521,7 @@ def load_shim(
         )
     except ShimBuildError as exc:
         raise NcclShimError(str(exc)) from exc
+    return lib, resolved_inc
 
 
 def _check_nccl(lib: ctypes.CDLL, code: int, op: str) -> None:
@@ -491,7 +534,7 @@ def _check_nccl(lib: ctypes.CDLL, code: int, op: str) -> None:
 
 def _resolve_window_flags(flags: str | int) -> int:
     if isinstance(flags, int) and not isinstance(flags, bool):
-        return flags
+        return checked_int("flags", flags, _INT32_MAX)
     if isinstance(flags, str):
         total = 0
         for part in flags.split("|"):
@@ -533,9 +576,11 @@ class NcclWindow:
         _external_owner: Any = None,
     ) -> None:
         self._window_handle = as_void_p(window_handle)
-        self._data_ptr = as_ptr_int(data_ptr)
-        self._nbytes = int(nbytes)
-        self._device_id = int(device_id)
+        if not self._window_handle.value:
+            raise ValueError("window_handle must be non-null")
+        self._data_ptr = _window_address(data_ptr, nbytes)
+        self._nbytes = nbytes
+        self._device_id = checked_int("device_id", device_id, _INT32_MAX)
         self._lib = _lib
         self._comm_ptr = _comm_ptr
         self._owns_memory = _owns_memory
@@ -544,7 +589,7 @@ class NcclWindow:
         self._external_owner = _external_owner
         self._peer_base_delta: int | None = None
         self._active_exports = 0
-        self._closed = False
+        self._state = "open"
 
     @classmethod
     def from_raw(
@@ -568,8 +613,8 @@ class NcclWindow:
         )
 
     def _ensure_open(self, action: str) -> None:
-        if self._closed:
-            raise NcclShimError(f"Cannot {action} on a closed NcclWindow")
+        if self._state != "open":
+            raise NcclShimError(f"Cannot {action} on a {self._state} NcclWindow")
 
     def _acquire_export(self) -> None:
         self._ensure_open("export a DLPack tensor")
@@ -581,7 +626,7 @@ class NcclWindow:
 
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._state == "closed"
 
     @property
     def active_exports(self) -> int:
@@ -624,11 +669,8 @@ class NcclWindow:
         objects (``torch.bfloat16``) without importing PyTorch.
         """
         self._ensure_open("create a DLPack view")
-        if byte_offset < 0:
-            raise ValueError(f"byte_offset must be non-negative, got {byte_offset}")
-        shape_tuple = tuple(int(dim) for dim in shape)
-        if any(dim < 0 for dim in shape_tuple):
-            raise ValueError(f"shape dimensions must be non-negative, got {shape_tuple}")
+        checked_int("byte_offset", byte_offset, _SIZE_MAX)
+        shape_tuple = tuple(checked_int("shape dimension", dim, (1 << 63) - 1) for dim in shape)
         numel = 1
         for dim in shape_tuple:
             numel *= dim
@@ -637,16 +679,18 @@ class NcclWindow:
             raise ValueError(
                 f"DLPack view [{byte_offset}..{byte_offset + req_bytes}) exceeds window nbytes={self._nbytes}"
             )
+        if device_id is not None:
+            checked_int("device_id", device_id, _INT32_MAX)
         return DLPackView(
             data_ptr=self._data_ptr + byte_offset,
             shape=shape_tuple,
             dtype=dtype,
             device_type=KDL_CUDA,
-            device_id=self._device_id if device_id is None else int(device_id),
+            device_id=self._device_id if device_id is None else device_id,
             owner=self,
             on_export_acquire=self._acquire_export,
             on_export_release=self._release_export,
-            is_owner_alive=lambda: not self._closed,
+            is_owner_alive=lambda: self._state == "open",
         )
 
     def __dlpack_device__(self) -> tuple[int, int]:
@@ -656,23 +700,21 @@ class NcclWindow:
         return self.view((self._nbytes,), "uint8").__dlpack__(**kwargs)
 
     def _validate_ptr_offset(self, offset: int) -> int:
-        if isinstance(offset, bool) or not isinstance(offset, int):
-            raise TypeError(f"offset must be int, got {type(offset).__name__}")
-        if offset < 0 or (self._nbytes > 0 and offset >= self._nbytes):
-            raise ValueError(f"offset={offset} out of range for window nbytes={self._nbytes}")
-        return offset
+        return checked_int("offset", offset, self._nbytes - 1)
 
     def lsa_ptr(self, lsa_rank: int, offset: int = 0) -> ctypes.c_void_p:
         """Host-side ``ncclGetLsaDevicePointer``: direct NVLink/MNNVL VA for ``lsa_rank``."""
         self._ensure_open("query lsa_ptr")
         if self._lib is None:
             raise NcclShimError("lsa_ptr() requires a shim-backed NcclWindow")
+        limit = self._owner_ctx.lsa_size - 1 if self._owner_ctx is not None else _INT32_MAX
+        checked_int("lsa_rank", lsa_rank, limit)
         off = self._validate_ptr_offset(offset)
         out = ctypes.c_void_p()
         _check_nccl(
             self._lib,
             self._lib.tirx_dist_nccl_get_lsa_device_pointer(
-                self._window_handle, off, int(lsa_rank), ctypes.byref(out)
+                self._window_handle, off, lsa_rank, ctypes.byref(out)
             ),
             "ncclGetLsaDevicePointer",
         )
@@ -683,7 +725,7 @@ class NcclWindow:
         _check_nccl(
             self._lib,
             self._lib.tirx_dist_nccl_get_peer_device_pointer(
-                self._window_handle, off, int(peer), ctypes.byref(out)
+                self._window_handle, off, peer, ctypes.byref(out)
             ),
             "ncclGetPeerDevicePointer",
         )
@@ -697,9 +739,10 @@ class NcclWindow:
         self._ensure_open("query peer_ptr")
         if self._lib is None:
             raise NcclShimError("peer_ptr() requires a shim-backed NcclWindow")
+        ctx = self._owner_ctx
+        checked_int("peer", peer, ctx.nranks - 1 if ctx is not None else _INT32_MAX)
         off = self._validate_ptr_offset(offset)
         out = self._raw_peer_ptr(peer, off)
-        ctx = self._owner_ctx
         if out.value is None or ctx is None or ctx.lsa_size == ctx.nranks:
             return out
 
@@ -712,7 +755,7 @@ class NcclWindow:
             if local.value is None or raw.value is None:
                 raise NcclShimError("Cannot resolve local NCCL window mapping for peer_ptr")
             self._peer_base_delta = local.value - raw.value
-        return ctypes.c_void_p(out.value + self._peer_base_delta)
+        return as_void_p(out.value + self._peer_base_delta)
 
     def multimem_ptr(self, offset: int = 0) -> ctypes.c_void_p:
         """Host-side ``ncclGetLsaMultimemDevicePointer``: NVLS multicast VA for ``T.ptx.multimem_ld_reduce``/``multimem_st``.
@@ -735,13 +778,16 @@ class NcclWindow:
         return out
 
     def close(self) -> None:
-        if self._closed:
+        """Once teardown starts, only cleanup may be retried, even if freeing memory fails."""
+        if self.is_closed:
             return
         if self._active_exports > 0:
             raise NcclShimError(
                 f"Cannot close NcclWindow while {self._active_exports} DLPack export(s) "
                 "are still alive; release exported tensors before closing the window."
             )
+        # A failed free leaves cleanup retryable, but the handle may already be gone.
+        self._state = "closing"
         if self._lib is not None:
             if self._owns_window and self._comm_ptr is not None:
                 _check_nccl(
@@ -759,13 +805,14 @@ class NcclWindow:
                     "ncclMemFree",
                 )
                 self._owns_memory = False
-        self._closed = True
+        self._state = "closed"
         self._external_owner = None
         if self._owner_ctx is not None:
             self._owner_ctx._windows.discard(self)
             self._owner_ctx = None
 
     def __enter__(self) -> NcclWindow:
+        self._ensure_open("enter")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -803,18 +850,31 @@ class NcclContext:
         _owns_dev_comm: bool = False,
         _nccl_include: str | os.PathLike[str] | None = None,
     ) -> None:
+        _check_ranks(rank, nranks)
         self._gpu_dev_comm = as_void_p(gpu_dev_comm)
-        self.rank = int(rank)
-        self.nranks = int(nranks)
+        if not self._gpu_dev_comm.value:
+            raise ValueError("gpu_dev_comm must be non-null")
+        self.rank = rank
+        self.nranks = nranks
         self.dev_comm_bytes = int(dev_comm_bytes)
         self.config = config
-        self.lsa_rank = int(rank) if lsa_rank is None else int(lsa_rank)
-        self.lsa_size = int(nranks) if lsa_size is None else int(lsa_size)
+        self.lsa_size = checked_int(
+            "lsa_size", nranks if lsa_size is None else lsa_size, nranks, minimum=1
+        )
+        self.lsa_rank = checked_int(
+            "lsa_rank", rank if lsa_rank is None else lsa_rank, self.lsa_size - 1
+        )
         self.gin_context_count = int(gin_context_count)
-        self.gin_signal_count = int(gin_signal_count)
+        # Raw NCCL pool includes private barrier slots; expose only the user-indexable prefix.
+        self.gin_signal_pool_size = int(gin_signal_count)
+        self.gin_signal_count = (
+            min(self.gin_signal_pool_size, _requested_user_signals(config))
+            if config is not None
+            else 0
+        )
         self.gin_counter_count = int(gin_counter_count)
         self.gin_backend = gin_backend
-        self._cuda_dev = int(cuda_dev) if cuda_dev is not None else None
+        self._cuda_dev = checked_int("cuda_dev", cuda_dev, _INT32_MAX) if cuda_dev is not None else None
         self._lib = _lib
         self._comm_ptr = _comm_ptr
         self._host_dev_comm = _host_dev_comm
@@ -827,7 +887,11 @@ class NcclContext:
     @staticmethod
     def get_unique_id(**shim_kwargs) -> bytes:
         """Generate a 128-byte ``ncclUniqueId`` for out-of-band broadcast."""
-        lib = load_shim(**shim_kwargs)
+        lib, _ = load_shim(**shim_kwargs)
+        return NcclContext._get_unique_id(lib)
+
+    @staticmethod
+    def _get_unique_id(lib: ctypes.CDLL) -> bytes:
         buf = ctypes.create_string_buffer(_NCCL_UNIQUE_ID_BYTES)
         _check_nccl(lib, lib.tirx_dist_nccl_get_unique_id(buf), "ncclGetUniqueId")
         return buf.raw
@@ -843,34 +907,40 @@ class NcclContext:
         **shim_kwargs,
     ) -> NcclContext:
         """Initialize ``ncclComm_t`` + ``ncclDevComm`` and upload the mirror to GPU."""
-        if len(unique_id) != _NCCL_UNIQUE_ID_BYTES:
-            raise ValueError(
-                f"unique_id must be {_NCCL_UNIQUE_ID_BYTES} bytes, got {len(unique_id)}"
-            )
-        cfg = config or NcclDevCommConfig()
-        lib = load_shim(**shim_kwargs)
+        _check_ranks(rank, nranks)
+        _check_unique_id(unique_id)
+        lib, include = load_shim(**shim_kwargs)
+        return cls._init_rank(rank, nranks, unique_id, config or NcclDevCommConfig(), lib, include)
+
+    @classmethod
+    def _init_rank(
+        cls,
+        rank: int,
+        nranks: int,
+        unique_id: bytes,
+        config: NcclDevCommConfig,
+        lib: ctypes.CDLL,
+        nccl_include: Path | None,
+    ) -> NcclContext:
         comm_ptr = ctypes.c_void_p()
         _check_nccl(
             lib,
-            lib.tirx_dist_nccl_comm_init_rank(
-                ctypes.byref(comm_ptr), int(nranks), unique_id, int(rank)
-            ),
+            lib.tirx_dist_nccl_comm_init_rank(ctypes.byref(comm_ptr), nranks, unique_id, rank),
             "ncclCommInitRank",
         )
         try:
-            ctx = cls._create_dev_comm(
+            return cls._create_dev_comm(
                 lib=lib,
                 comm_ptr=comm_ptr,
                 rank=rank,
                 nranks=nranks,
-                config=cfg,
+                config=config,
                 owns_comm=True,
-                nccl_include=shim_kwargs.get("nccl_include"),
+                nccl_include=nccl_include,
             )
         except Exception:
             lib.tirx_dist_nccl_comm_destroy(comm_ptr)
             raise
-        return ctx
 
     @classmethod
     def from_process_group(
@@ -882,9 +952,9 @@ class NcclContext:
     ) -> NcclContext:
         """Bootstrap a dedicated ``NcclContext`` over an existing ``torch.distributed.ProcessGroup``.
 
-        Validates ``config`` and loads the host shim on every rank before UID
-        broadcast so local build/config failures do not silently stall peers.
-        Lazily imports ``torch.distributed`` so PyTorch remains an optional dependency.
+        Exchange preflight status and the root's UID in one group collective.
+        All ranks must participate. This covers setup errors before entering
+        NCCL, not process loss or hangs inside native collectives.
         """
         import torch.distributed as dist
 
@@ -892,16 +962,28 @@ class NcclContext:
             raise RuntimeError(
                 "torch.distributed must be initialized before calling NcclContext.from_process_group"
             )
-        cfg = config or NcclDevCommConfig()
-        # Validate C struct conversion and compile/load shim upfront on all ranks.
-        cfg.to_c_struct()
-        load_shim(**shim_kwargs)
         rank = dist.get_rank(group)
         nranks = dist.get_world_size(group)
-        src = dist.get_global_rank(group, 0) if group is not None else 0
-        uid_box = [cls.get_unique_id(**shim_kwargs) if rank == 0 else b""]
-        dist.broadcast_object_list(uid_box, src=src, group=group)
-        return cls.init_rank(rank, nranks, uid_box[0], config=cfg, **shim_kwargs)
+        _check_ranks(rank, nranks)
+        local_error = None
+        try:
+            cfg = config or NcclDevCommConfig()
+            cfg.to_c_struct()
+            lib, include = load_shim(**shim_kwargs)
+            uid = cls._get_unique_id(lib) if rank == 0 else None
+            status = (None, uid)
+        except Exception as exc:
+            local_error = exc
+            status = (f"{type(exc).__name__}: {exc}", None)
+
+        results = [None] * nranks
+        dist.all_gather_object(results, status, group=group)
+        failures = [f"rank {i}: {err}" for i, (err, _) in enumerate(results) if err]
+        if failures:
+            raise NcclShimError("NCCL bootstrap failed: " + "; ".join(failures)) from local_error
+        root_uid = results[0][1]
+        _check_unique_id(root_uid)
+        return cls._init_rank(rank, nranks, root_uid, cfg, lib, include)
 
     @classmethod
     def from_existing_comm(
@@ -914,16 +996,20 @@ class NcclContext:
         **shim_kwargs,
     ) -> NcclContext:
         """Create a ``ncclDevComm`` atop an existing blocking ``ncclComm_t`` without owning it."""
+        _check_ranks(rank, nranks)
+        comm_ptr = as_void_p(comm_ptr)
+        if not comm_ptr.value:
+            raise ValueError("comm_ptr must be non-null")
         cfg = config or NcclDevCommConfig()
-        lib = load_shim(**shim_kwargs)
+        lib, include = load_shim(**shim_kwargs)
         return cls._create_dev_comm(
             lib=lib,
-            comm_ptr=as_void_p(comm_ptr),
+            comm_ptr=comm_ptr,
             rank=rank,
             nranks=nranks,
             config=cfg,
             owns_comm=False,
-            nccl_include=shim_kwargs.get("nccl_include"),
+            nccl_include=include,
         )
 
     @classmethod
@@ -938,7 +1024,7 @@ class NcclContext:
         lsa_size: int | None = None,
         gin_backend: GinBackend | None = None,
     ) -> NcclContext:
-        """Wrap an externally uploaded GPU ``ncclDevComm*`` (zero shim compilation)."""
+        """Wrap an external GPU ``ncclDevComm*``. Resource validation via ``require()`` is unavailable."""
         return cls(
             gpu_dev_comm=gpu_dev_comm_ptr,
             rank=rank,
@@ -964,17 +1050,7 @@ class NcclContext:
         nccl_include: str | os.PathLike[str] | None = None,
     ) -> NcclContext:
         c_cfg = config.to_c_struct()
-        # NCCL 2.32.7 proxy GET completion passes signalsGinHandle to
-        # ncclRmaIbProxyIFlush. Without a signal registration the IB backend
-        # dereferences a null handle. GIN barriers already reserve signals.
-        # Backend 0 means automatic selection and may resolve to proxy.
-        if (
-            config.gin_connection_type != "none"
-            and config.gin_type in ("proxy", "auto", "none")
-            and not (config.gin_signal_count or config.barrier_count
-                     or config.world_gin_barrier_count or config.rail_gin_barrier_count)
-        ):
-            c_cfg.gin_signal_count = 1
+        c_cfg.gin_signal_count = _requested_user_signals(config)
         host_buf = ctypes.c_void_p()
         gpu_buf = ctypes.c_void_p()
         info = _CTirxDistNcclDevCommInfo()
@@ -990,25 +1066,29 @@ class NcclContext:
             "ncclDevCommCreate",
         )
         effective_backend = _GIN_NET_DEVICE_TYPE_TO_NAME.get(int(info.gin_backend_type))
-        return cls(
-            gpu_dev_comm=gpu_buf,
-            rank=rank,
-            nranks=nranks,
-            dev_comm_bytes=int(info.dev_comm_bytes),
-            config=config,
-            lsa_rank=int(info.lsa_rank),
-            lsa_size=int(info.lsa_size) if info.lsa_size > 0 else int(nranks),
-            gin_context_count=int(info.gin_context_count),
-            gin_signal_count=int(info.gin_signal_count),
-            gin_counter_count=int(info.gin_counter_count),
-            gin_backend=effective_backend,
-            _lib=lib,
-            _comm_ptr=comm_ptr,
-            _host_dev_comm=host_buf,
-            _owns_comm=owns_comm,
-            _owns_dev_comm=True,
-            _nccl_include=nccl_include,
-        )
+        try:
+            return cls(
+                gpu_dev_comm=gpu_buf,
+                rank=rank,
+                nranks=nranks,
+                dev_comm_bytes=int(info.dev_comm_bytes),
+                config=config,
+                lsa_rank=int(info.lsa_rank),
+                lsa_size=int(info.lsa_size) if info.lsa_size > 0 else int(nranks),
+                gin_context_count=int(info.gin_context_count),
+                gin_signal_count=info.gin_signal_count,
+                gin_counter_count=int(info.gin_counter_count),
+                gin_backend=effective_backend,
+                _lib=lib,
+                _comm_ptr=comm_ptr,
+                _host_dev_comm=host_buf,
+                _owns_comm=owns_comm,
+                _owns_dev_comm=True,
+                _nccl_include=nccl_include,
+            )
+        except Exception:
+            lib.tirx_dist_nccl_dev_comm_destroy(comm_ptr, host_buf, gpu_buf)
+            raise
 
     def _ensure_open(self, action: str) -> None:
         if self._closed:
@@ -1037,7 +1117,7 @@ class NcclContext:
         self._ensure_open("access cuda_dev")
         if self._cuda_dev is None:
             if self._lib is not None and self._comm_ptr is not None:
-                self._cuda_dev = int(self.query_properties().cuda_dev)
+                self._cuda_dev = checked_int("cuda_dev", self.query_properties().cuda_dev, _INT32_MAX)
             else:
                 self._cuda_dev = 0
         return self._cuda_dev
@@ -1065,7 +1145,7 @@ class NcclContext:
         """
         self._ensure_open("validate resource requirements")
         if self.config is None:
-            return
+            raise NcclShimError("Cannot validate resources without a config (from_raw context)")
         cfg = self.config
         errors: list[str] = []
         if required.lsa_multimem and not cfg.lsa_multimem:
@@ -1085,32 +1165,28 @@ class NcclContext:
                 f"gin_connection_type={required.gin_connection_type!r} required, "
                 f"context has {cfg.gin_connection_type!r}"
             )
+        elif (
+            required.gin_connection_type == "custom_stride"
+            and cfg.gin_custom_stride != required.gin_custom_stride
+        ):
+            errors.append(
+                f"gin_custom_stride={required.gin_custom_stride} required, "
+                f"context has {cfg.gin_custom_stride}"
+            )
         if required.gin_connection_type != "none":
-            eff_ctx = self.gin_context_count or cfg.gin_context_count
-            eff_sig = self.gin_signal_count or cfg.gin_signal_count
-            eff_ctr = self.gin_counter_count or cfg.gin_counter_count
-            if required.gin_context_count > eff_ctx:
-                errors.append(
-                    f"gin_context_count>={required.gin_context_count} required, "
-                    f"context has effective {eff_ctx}"
-                )
-            if required.gin_signal_count > eff_sig:
-                errors.append(
-                    f"gin_signal_count>={required.gin_signal_count} required, "
-                    f"context has effective {eff_sig}"
-                )
-            if required.gin_counter_count > eff_ctr:
-                errors.append(
-                    f"gin_counter_count>={required.gin_counter_count} required, "
-                    f"context has effective {eff_ctr}"
-                )
+            for field_name in ("gin_context_count", "gin_signal_count", "gin_counter_count"):
+                req_val = getattr(required, field_name)
+                have_val = getattr(self, field_name)
+                if req_val > have_val:
+                    errors.append(f"{field_name}>={req_val} required, context has effective {have_val}")
+            if required.gin_exclusive_contexts and not cfg.gin_exclusive_contexts:
+                errors.append("gin_exclusive_contexts=True required by operator")
             if required.gin_strong_signals_required and not cfg.gin_strong_signals_required:
                 errors.append("gin_strong_signals_required=True required by operator")
             if required.gin_va_signals_required and not cfg.gin_va_signals_required:
                 errors.append("gin_va_signals_required=True required by operator")
             if (
                 required.gin_type not in ("auto", "none")
-                and self.gin_backend is not None
                 and self.gin_backend != required.gin_type
             ):
                 errors.append(
@@ -1177,46 +1253,22 @@ class NcclContext:
         self._ensure_open("alloc_window")
         if self._lib is None or self._comm_ptr is None:
             raise NcclShimError("alloc_window() requires a live ncclComm_t handle")
-        if nbytes <= 0:
-            raise ValueError(f"nbytes must be positive, got {nbytes}")
+        checked_int("nbytes", nbytes, _SIZE_MAX, minimum=1)
         win_flags = _resolve_window_flags(flags)
         # Resolve cuda_dev upfront so a query failure never leaks an allocated/registered window.
         dev_id = self.cuda_dev
         ptr = ctypes.c_void_p()
         _check_nccl(
             self._lib,
-            self._lib.tirx_dist_nccl_mem_alloc(ctypes.byref(ptr), int(nbytes)),
+            self._lib.tirx_dist_nccl_mem_alloc(ctypes.byref(ptr), nbytes),
             "ncclMemAlloc",
         )
-        win = ctypes.c_void_p()
         try:
-            _check_nccl(
-                self._lib,
-                self._lib.tirx_dist_nccl_window_register(
-                    self._comm_ptr,
-                    ptr,
-                    int(nbytes),
-                    win_flags,
-                    ctypes.byref(win),
-                ),
-                "ncclCommWindowRegister",
-            )
+            address = _window_address(ptr, nbytes)
+            return self._register_window(address, nbytes, win_flags, dev_id, owns_memory=True)
         except Exception:
             self._lib.tirx_dist_nccl_mem_free(ptr)
             raise
-        window = NcclWindow(
-            window_handle=win,
-            data_ptr=ptr,
-            nbytes=int(nbytes),
-            device_id=dev_id,
-            _lib=self._lib,
-            _comm_ptr=self._comm_ptr,
-            _owns_memory=True,
-            _owns_window=True,
-            _owner_ctx=self,
-        )
-        self._windows.add(window)
-        return window
 
     def register_window(
         self,
@@ -1236,17 +1288,27 @@ class NcclContext:
         self._ensure_open("register_window")
         if self._lib is None or self._comm_ptr is None:
             raise NcclShimError("register_window() requires a live ncclComm_t handle")
-        if nbytes <= 0:
-            raise ValueError(f"nbytes must be positive, got {nbytes}")
+        address = _window_address(data_ptr, nbytes)
         win_flags = _resolve_window_flags(flags)
-        dev_id = self.cuda_dev
+        return self._register_window(address, nbytes, win_flags, self.cuda_dev, owner=owner)
+
+    def _register_window(
+        self,
+        address: int,
+        nbytes: int,
+        win_flags: int,
+        dev_id: int,
+        *,
+        owns_memory: bool = False,
+        owner: Any = None,
+    ) -> NcclWindow:
         win = ctypes.c_void_p()
         _check_nccl(
             self._lib,
             self._lib.tirx_dist_nccl_window_register(
                 self._comm_ptr,
-                as_void_p(data_ptr),
-                int(nbytes),
+                as_void_p(address),
+                nbytes,
                 win_flags,
                 ctypes.byref(win),
             ),
@@ -1254,12 +1316,12 @@ class NcclContext:
         )
         window = NcclWindow(
             window_handle=win,
-            data_ptr=data_ptr,
-            nbytes=int(nbytes),
+            data_ptr=address,
+            nbytes=nbytes,
             device_id=dev_id,
             _lib=self._lib,
             _comm_ptr=self._comm_ptr,
-            _owns_memory=False,
+            _owns_memory=owns_memory,
             _owns_window=True,
             _owner_ctx=self,
             _external_owner=owner,

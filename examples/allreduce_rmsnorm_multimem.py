@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Adapted from NVIDIA NCCL:
+# https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/examples/07_kernel_fusion/02_rmsnorm_multimem/c/main.cu
+# Rewritten in TIRx with vectorized multimem operations and CTA-local RMSNorm.
+
 """Zero-Copy 3-Phase Fused ReduceScatter -> RMSNorm -> AllGather via ``@T.function``.
 
 Comm-compute fusion example (TIRx port of NCCL ``07_kernel_fusion/02_rmsnorm_multimem``):
