@@ -1,6 +1,6 @@
 """Thin host runtime binding directly to ``libmooncake_pg.so`` C ABI.
 
-Calls the stable C APIs in ``mooncake_pg.h`` and ``device_comm/mooncake_pg_device.h``
+Calls the experimental C APIs in ``mooncake_pg.h`` and ``device_comm/mooncake_pg_device.h``
 via ``ctypes``—no host C++ shim compilation required. Supports:
 - Standalone elastic bootstrap (:meth:`MooncakeContext.connect`, including
   late-joining extension/replacement ranks) as well as PyTorch ProcessGroup
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tirx_distributed.common.dlpack import DLPackView, KDL_CUDA, dtype_itemsize
-from tirx_distributed.common.shim import as_ptr_int, as_void_p
+from tirx_distributed.common.shim import as_ptr_int, as_void_p, checked_int
 
 from .config import (
     backend_config as _mooncake_backend_config,
@@ -41,6 +41,8 @@ _MOONCAKE_PG_ID_RESOLVE_CREATE_OR_ATTACH = 0
 _MOONCAKE_PG_ID_RESOLVE_ATTACH_OR_EXTEND = 1
 _MOONCAKE_PG_GPU_COLLECTIVE_BACKEND_NEW = 1
 _COORDINATOR_ADDR_BUF_SIZE = 256
+_INT32_MAX = (1 << 31) - 1
+_SIZE_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
 # Proposal statuses (match mooncakePgProposalStatus_t in mooncake_pg.h)
 PROPOSAL_REJECTED = 0
@@ -327,19 +329,11 @@ def load_mooncake_pg_lib(
     lib_path: str | os.PathLike[str] | None = None,
 ) -> ctypes.CDLL:
     """Locate and load ``libmooncake_pg.so`` (with C ABI prototype bindings)."""
-    _, _, found = discover_mooncake_paths(
-        explicit_root=mooncake_root,
-        explicit_lib=lib_path,
-    )
-    if found is not None:
-        target = str(found)
-    elif lib_path is None and not os.environ.get("MOONCAKE_PG_LIB"):
-        target = "libmooncake_pg.so"
-    else:
-        raise MooncakeRuntimeError(
-            "Could not locate libmooncake_pg.so; pass lib_path=... or set "
-            "MOONCAKE_PG_LIB / MOONCAKE_BUILD_DIR / MOONCAKE_ROOT."
-        )
+    try:
+        _, _, found = discover_mooncake_paths(explicit_root=mooncake_root, explicit_lib=lib_path)
+    except FileNotFoundError as exc:
+        raise MooncakeRuntimeError(str(exc)) from exc
+    target = str(found.resolve()) if found is not None else "libmooncake_pg.so"
     try:
         lib = ctypes.CDLL(target, mode=ctypes.RTLD_GLOBAL)
     except OSError as exc:
@@ -403,24 +397,26 @@ class MooncakeWindow:
         _lib: Any = None,
         _owner_ctx: MooncakeContext | None = None,
     ) -> None:
-        self._data_ptr = as_ptr_int(data_ptr)
-        self._region_offset = int(region_offset)
-        self._nbytes = int(nbytes)
-        self._device_id = int(device_id)
+        self._nbytes = checked_int("nbytes", nbytes, _SIZE_MAX, minimum=1)
+        self._data_ptr = checked_int("data_ptr", as_ptr_int(data_ptr), _SIZE_MAX - nbytes + 1, minimum=1)
+        self._region_offset = checked_int("region_offset", region_offset, _SIZE_MAX - nbytes + 1)
+        self._device_id = checked_int("device_id", device_id, _INT32_MAX)
         self._is_local_staging = bool(is_local_staging)
         self._slice_handle = _slice_handle
         self._lib = _lib
         self._owner_ctx = _owner_ctx
         self._active_exports = 0
-        self._closed = False
+        self._state = "open"
 
     def _ensure_open(self, action: str) -> None:
-        if self._closed:
-            raise MooncakeRuntimeError(f"Cannot {action} on a closed MooncakeWindow")
+        if self._state != "open":
+            raise MooncakeRuntimeError(f"Cannot {action} on a {self._state} MooncakeWindow")
+        if self._owner_ctx is not None:
+            self._owner_ctx._ensure_open(action)
 
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._state == "closed"
 
     @property
     def data_ptr(self) -> int:
@@ -434,7 +430,7 @@ class MooncakeWindow:
 
     @property
     def region_offset(self) -> int:
-        """Byte offset within the DTS backing region (pass to ``D.mooncake.put/signal/remote_ptr``)."""
+        """Byte offset in this slice's own DTS region. Staging offsets are local only."""
         self._ensure_open("access region_offset")
         return self._region_offset
 
@@ -455,8 +451,8 @@ class MooncakeWindow:
         return self._active_exports
 
     def _acquire_export_lease(self) -> None:
-        if self._closed:
-            raise BufferError("Cannot export DLPack tensor from a closed MooncakeWindow")
+        if self._state != "open":
+            raise BufferError(f"Cannot export DLPack tensor from a {self._state} MooncakeWindow")
         self._active_exports += 1
 
     def _release_export_lease(self) -> None:
@@ -472,15 +468,10 @@ class MooncakeWindow:
     ) -> DLPackView:
         """Return a zero-copy ``DLPackView`` over this slice (``torch.from_dlpack(win.view(...))``)."""
         self._ensure_open("create DLPack view")
-        if isinstance(byte_offset, bool) or not isinstance(byte_offset, int):
-            raise TypeError(f"byte_offset must be int, got {type(byte_offset).__name__}")
-        if byte_offset < 0:
-            raise ValueError(f"byte_offset must be non-negative, got {byte_offset}")
-        shape_tuple = tuple(int(dim) for dim in shape)
+        checked_int("byte_offset", byte_offset, self._nbytes)
+        shape_tuple = tuple(checked_int("shape dimension", dim, (1 << 63) - 1) for dim in shape)
         numel = 1
         for dim in shape_tuple:
-            if dim < 0:
-                raise ValueError(f"shape dimensions must be non-negative, got {shape_tuple}")
             numel *= dim
         itemsize = dtype_itemsize(dtype)
         required = byte_offset + numel * itemsize
@@ -498,31 +489,34 @@ class MooncakeWindow:
             owner=self,
             on_export_acquire=self._acquire_export_lease,
             on_export_release=self._release_export_lease,
-            is_owner_alive=lambda: not self._closed,
+            is_owner_alive=lambda: self._state == "open" and (
+                self._owner_ctx is None or self._owner_ctx._state == "open"
+            ),
         )
 
     def close(self) -> None:
-        if self._closed:
+        if self.is_closed:
             return
         if self._active_exports > 0:
             raise MooncakeRuntimeError(
                 f"Cannot close MooncakeWindow while {self._active_exports} DLPack view(s) are still alive; "
                 "delete exported tensors first."
             )
+        self._state = "closing"
         if self._lib is not None and self._slice_handle is not None:
-            handle = self._slice_handle
-            self._slice_handle = None
             _check_pg(
                 self._lib,
-                self._lib.mooncakePgDeviceFreeRegion(handle),
+                self._lib.mooncakePgDeviceFreeRegion(self._slice_handle),
                 "mooncakePgDeviceFreeRegion",
             )
-        self._closed = True
+            self._slice_handle = None
+        self._state = "closed"
         if self._owner_ctx is not None:
             self._owner_ctx._windows.discard(self)
             self._owner_ctx = None
 
     def __enter__(self) -> MooncakeWindow:
+        self._ensure_open("enter")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -536,7 +530,12 @@ class MooncakeWindow:
 
 
 class MooncakeContext:
-    """Host owner for a Mooncake PG DTS context (``DeviceTransferHandle*`` + elastic membership)."""
+    """Mooncake PG device handle and elastic membership.
+
+    External TIRx kernels do not participate in the DTS StrongStream pause
+    protocol. Synchronize them before changing membership or routes, freeing
+    windows or closing the context. A timeout does not cancel in-flight transfers.
+    """
 
     def __init__(
         self,
@@ -558,22 +557,31 @@ class MooncakeContext:
         _mooncake_root: str | os.PathLike[str] | None = None,
     ) -> None:
         self._device_handle = as_void_p(device_handle)
-        self.rank = int(rank)
-        self.nranks = int(nranks)
-        self.max_group_size = int(max_group_size if max_group_size is not None else nranks)
-        self.device_index = int(device_index)
-        self.max_transfer_lanes = int(max_transfer_lanes)
+        if not self._device_handle:
+            raise ValueError("device_handle must be non-null")
+        self.nranks = checked_int("nranks", nranks, MOONCAKE_PG_MAX_RANKS, minimum=1)
+        self.max_group_size = checked_int(
+            "max_group_size", nranks if max_group_size is None else max_group_size,
+            MOONCAKE_PG_MAX_RANKS, minimum=nranks,
+        )
+        self.rank = checked_int("rank", rank, self.max_group_size - 1)
+        self.device_index = checked_int("device_index", device_index, _INT32_MAX)
+        self.max_transfer_lanes = checked_int("max_transfer_lanes", max_transfer_lanes, 32, minimum=1)
         self.clock_rate_khz = int(clock_rate_khz)
-        self.peer_accessible_base = int(peer_accessible_base)
-        self.peer_accessible_size = int(peer_accessible_size)
+        self.peer_accessible_size = checked_int("peer_accessible_size", peer_accessible_size, _SIZE_MAX)
+        self.peer_accessible_base = checked_int(
+            "peer_accessible_base", peer_accessible_base, _SIZE_MAX - max(0, peer_accessible_size - 1),
+            minimum=1 if peer_accessible_size else 0,
+        )
         self.coordinator_addr = coordinator_addr
         self._lib = _lib
         self._pg_ctx = _pg_ctx
         self._pg_comm = _pg_comm
         self._owns_ctx = bool(_owns_ctx)
+        self._borrowed_owner = None
         self._mooncake_root = _mooncake_root
         self._windows: set[MooncakeWindow] = set()
-        self._closed = False
+        self._state = "open"
 
     @classmethod
     def from_raw(
@@ -626,10 +634,10 @@ class MooncakeContext:
         handles on :meth:`close`. Windows allocated via :meth:`alloc_window`
         are still tracked and freed on close.
         """
-        ctx_int = as_ptr_int(pg_context)
-        if ctx_int == 0:
-            raise ValueError("pg_context must be a non-null mooncakePgContext_t pointer")
-        comm_int = as_ptr_int(pg_comm) if pg_comm is not None else 0
+        pg_ctx = as_void_p(pg_context)
+        comm_ptr = as_void_p(pg_comm) if pg_comm is not None else None
+        if not pg_ctx or (pg_comm is not None and not comm_ptr):
+            raise ValueError("pg_context and any supplied pg_comm must be non-null")
 
         lib = (
             _lib
@@ -638,9 +646,6 @@ class MooncakeContext:
         )
         if _lib is not None:
             _configure_lib_prototypes(lib)
-
-        pg_ctx = ctypes.c_void_p(ctx_int)
-        comm_ptr = ctypes.c_void_p(comm_int) if comm_int != 0 else None
 
         dev_handle = ctypes.c_void_p()
         _check_pg(
@@ -655,6 +660,12 @@ class MooncakeContext:
             lib.mooncakePgDeviceGetInfo(pg_ctx, ctypes.byref(info)),
             "mooncakePgDeviceGetInfo",
         )
+        if info.version != MOONCAKE_PG_DEVICE_API_VERSION:
+            raise MooncakeRuntimeError(
+                f"Mooncake Device API version {info.version}, expected {MOONCAKE_PG_DEVICE_API_VERSION}"
+            )
+        if not dev_handle:
+            raise MooncakeRuntimeError("mooncakePgDeviceGetHandle returned a null device handle")
 
         resolved_nranks = nranks
         resolved_max_size = max_group_size
@@ -683,12 +694,13 @@ class MooncakeContext:
             resolved_max_size = int(info.maxWorldSize)
         if resolved_nranks is None:
             resolved_nranks = resolved_max_size
+        checked_int("max_group_size", resolved_max_size, info.maxWorldSize, minimum=1)
 
         return cls(
             device_handle=dev_handle,
             rank=int(info.rank),
-            nranks=int(resolved_nranks),
-            max_group_size=int(resolved_max_size),
+            nranks=resolved_nranks,
+            max_group_size=resolved_max_size,
             device_index=int(info.deviceIndex),
             max_transfer_lanes=int(info.maxTransferLanes),
             clock_rate_khz=int(info.clockRateKhz),
@@ -721,6 +733,7 @@ class MooncakeContext:
         mooncake_root: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         _lib: Any = None,
+        _process_group: Any = None,
     ) -> MooncakeContext:
         """Create a ``MooncakeContext`` directly over ``libmooncake_pg.so`` C ABI.
 
@@ -734,85 +747,111 @@ class MooncakeContext:
         - Late-joining or replacement ranks pass ``is_extension=True`` and then
           call :meth:`join` while existing members call :meth:`activate_ranks`.
         """
-        max_size = int(max_group_size if max_group_size is not None else nranks)
-        if nranks <= 0 or max_size < nranks or max_size > MOONCAKE_PG_MAX_RANKS:
-            raise ValueError(
-                f"Invalid nranks={nranks}, max_group_size={max_size} "
-                f"(must satisfy 1 <= nranks <= max_group_size <= {MOONCAKE_PG_MAX_RANKS})"
-            )
-        if not (0 <= rank < max_size):
-            raise ValueError(f"rank={rank} out of range [0, {max_size})")
-
-        lib = (
-            _lib
-            if _lib is not None
-            else load_mooncake_pg_lib(mooncake_root=mooncake_root, lib_path=lib_path)
-        )
-        if _lib is not None:
-            _configure_lib_prototypes(lib)
-
-        dev_idx = int(device_index) if device_index is not None else _MOONCAKE_PG_CONFIG_UNDEF_INT
-
         pg_ctx = ctypes.c_void_p()
         pg_comm = ctypes.c_void_p()
-        _check_pg(lib, lib.mooncakePgContextCreate(ctypes.byref(pg_ctx)), "mooncakePgContextCreate")
+        lib = _lib
+        resolved_coord = coordinator_addr
+        exchange_addr = _process_group is not None and coordinator_addr is None
+        local_error = None
         try:
-            if host_ip:
-                _check_pg(
-                    lib,
-                    lib.mooncakePgContextSetHostIp(pg_ctx, host_ip.encode("utf-8")),
-                    "mooncakePgContextSetHostIp",
+            try:
+                checked_int("nranks", nranks, MOONCAKE_PG_MAX_RANKS, minimum=1)
+                max_size = checked_int(
+                    "max_group_size", nranks if max_group_size is None else max_group_size,
+                    MOONCAKE_PG_MAX_RANKS, minimum=nranks,
                 )
-            if device_filter:
-                encoded = [s.encode("utf-8") for s in device_filter]
-                arr = (ctypes.c_char_p * len(encoded))(*encoded)
-                _check_pg(
-                    lib,
-                    lib.mooncakePgContextSetDeviceFilter(pg_ctx, arr, len(encoded)),
-                    "mooncakePgContextSetDeviceFilter",
-                )
+                comm_size = max_size if is_extension else nranks
+                checked_int("rank", rank, comm_size - 1)
+                if _process_group is not None:
+                    import torch
 
-            _check_pg(
-                lib,
-                lib.mooncakePgContextInitialize(pg_ctx, int(rank), int(max_size)),
-                "mooncakePgContextInitialize",
-            )
-
-            resolved_coord = coordinator_addr
-            if resolved_coord is None:
-                if rank != 0:
-                    raise ValueError("Non-zero ranks must provide coordinator_addr")
-                buf = ctypes.create_string_buffer(_COORDINATOR_ADDR_BUF_SIZE)
+                    device_index = torch.cuda.current_device() if torch.cuda.is_available() else 0
+                dev_idx = (
+                    _MOONCAKE_PG_CONFIG_UNDEF_INT
+                    if device_index is None
+                    else checked_int("device_index", device_index, _INT32_MAX)
+                )
+                group_id_bytes = group_id.encode("utf-8")
+                if not group_id_bytes or b"\0" in group_id_bytes:
+                    raise ValueError("group_id must be nonempty and contain no NUL")
+                if lib is None:
+                    lib = load_mooncake_pg_lib(mooncake_root=mooncake_root, lib_path=lib_path)
+                else:
+                    _configure_lib_prototypes(lib)
+                _check_pg(
+                    lib, lib.mooncakePgContextCreate(ctypes.byref(pg_ctx)), "mooncakePgContextCreate"
+                )
+                if not pg_ctx:
+                    raise MooncakeRuntimeError("mooncakePgContextCreate returned a null context")
+                if host_ip:
+                    _check_pg(
+                        lib,
+                        lib.mooncakePgContextSetHostIp(pg_ctx, host_ip.encode("utf-8")),
+                        "mooncakePgContextSetHostIp",
+                    )
+                if device_filter:
+                    encoded = [s.encode("utf-8") for s in device_filter]
+                    arr = (ctypes.c_char_p * len(encoded))(*encoded)
+                    _check_pg(
+                        lib,
+                        lib.mooncakePgContextSetDeviceFilter(pg_ctx, arr, len(encoded)),
+                        "mooncakePgContextSetDeviceFilter",
+                    )
                 _check_pg(
                     lib,
-                    lib.mooncakePgContextLaunchCoordinator(
-                        pg_ctx, buf, _COORDINATOR_ADDR_BUF_SIZE
-                    ),
-                    "mooncakePgContextLaunchCoordinator",
+                    lib.mooncakePgContextInitialize(pg_ctx, rank, max_size),
+                    "mooncakePgContextInitialize",
                 )
-                resolved_coord = buf.value.decode("utf-8")
+                if resolved_coord is None and rank == 0:
+                    buf = ctypes.create_string_buffer(_COORDINATOR_ADDR_BUF_SIZE)
+                    _check_pg(
+                        lib,
+                        lib.mooncakePgContextLaunchCoordinator(pg_ctx, buf, len(buf)),
+                        "mooncakePgContextLaunchCoordinator",
+                    )
+                    resolved_coord = buf.value.decode("utf-8")
+                    if not resolved_coord:
+                        raise MooncakeRuntimeError(
+                            "mooncakePgContextLaunchCoordinator returned empty address"
+                        )
+                    if on_coordinator_ready is not None:
+                        on_coordinator_ready(resolved_coord)
+            except Exception as exc:
+                if not exchange_addr:
+                    raise
+                local_error = exc
+
+            if exchange_addr:
+                import torch.distributed as dist
+
+                error = None if local_error is None else f"{type(local_error).__name__}: {local_error}"
+                results = [None] * nranks
+                dist.all_gather_object(results, (error, resolved_coord), group=_process_group)
+                failures = [f"rank {i}: {err}" for i, (err, _) in enumerate(results) if err]
+                if failures:
+                    raise MooncakeRuntimeError(
+                        "Mooncake bootstrap failed: " + "; ".join(failures)
+                    ) from local_error
+                resolved_coord = results[0][1]
                 if not resolved_coord:
-                    raise MooncakeRuntimeError("mooncakePgContextLaunchCoordinator returned empty address")
-                if callable(on_coordinator_ready):
-                    on_coordinator_ready(resolved_coord)
-
+                    raise MooncakeRuntimeError("Missing Coordinator address from rank 0")
+            if not resolved_coord:
+                raise ValueError("Non-zero ranks must provide coordinator_addr")
             _check_pg(
                 lib,
                 lib.mooncakePgContextConnectCoordinator(pg_ctx, resolved_coord.encode("utf-8")),
                 "mooncakePgContextConnectCoordinator",
             )
 
-            comm_size = int(max_size if is_extension else nranks)
             global_ranks = (ctypes.c_int32 * comm_size)(*range(comm_size))
-            group_id_bytes = group_id.encode("utf-8")
             comm_cfg = _CMooncakePgCommConfig(
                 structSize=ctypes.sizeof(_CMooncakePgCommConfig),
                 magic=_MOONCAKE_PG_COMM_CONFIG_MAGIC,
                 version=_MOONCAKE_PG_COMM_CONFIG_VERSION,
                 groupId=group_id_bytes,
-                rank=int(rank),
+                rank=rank,
                 size=comm_size,
-                maxGroupSize=int(max_size),
+                maxGroupSize=max_size,
                 globalRanks=global_ranks,
                 globalRankCount=comm_size,
                 deviceType=_MOONCAKE_PG_DEVICE_GPU,
@@ -836,43 +875,22 @@ class MooncakeContext:
                 "mooncakePgCommCreate",
             )
 
-            dev_handle = ctypes.c_void_p()
-            _check_pg(
-                lib,
-                lib.mooncakePgDeviceGetHandle(pg_ctx, ctypes.byref(dev_handle)),
-                "mooncakePgDeviceGetHandle",
+            if not pg_comm:
+                raise MooncakeRuntimeError("mooncakePgCommCreate returned a null communicator")
+            ctx = cls.from_existing(
+                pg_ctx, pg_comm=pg_comm, nranks=nranks, max_group_size=max_size,
+                coordinator_addr=resolved_coord, mooncake_root=mooncake_root, _lib=lib,
             )
-            info = _CMooncakePgDeviceInfo()
-            info.structSize = ctypes.sizeof(_CMooncakePgDeviceInfo)
-            _check_pg(
-                lib,
-                lib.mooncakePgDeviceGetInfo(pg_ctx, ctypes.byref(info)),
-                "mooncakePgDeviceGetInfo",
-            )
+            if ctx.rank != rank:
+                raise MooncakeRuntimeError(f"Mooncake device rank {ctx.rank} differs from rank {rank}")
+            ctx._owns_ctx = True
+            return ctx
         except Exception:
             if pg_comm.value:
                 lib.mooncakePgCommDestroy(pg_comm)
             if pg_ctx.value:
                 lib.mooncakePgContextDestroy(pg_ctx)
             raise
-
-        return cls(
-            device_handle=dev_handle,
-            rank=int(info.rank),
-            nranks=int(nranks),
-            max_group_size=int(max_size),
-            device_index=int(info.deviceIndex),
-            max_transfer_lanes=int(info.maxTransferLanes),
-            clock_rate_khz=int(info.clockRateKhz),
-            peer_accessible_base=int(info.peerAccessibleBase),
-            peer_accessible_size=int(info.peerAccessibleSize),
-            coordinator_addr=resolved_coord,
-            _lib=lib,
-            _pg_ctx=pg_ctx,
-            _pg_comm=pg_comm,
-            _owns_ctx=True,
-            _mooncake_root=mooncake_root,
-        )
 
     @classmethod
     def from_process_group(
@@ -895,10 +913,12 @@ class MooncakeContext:
           control plane and DTS without launching a second Coordinator.
         - Otherwise, bootstraps a standalone Mooncake PG context. Pass
           ``coordinator_addr`` to attach to an already-running external Coordinator;
-          when omitted, rank 0 launches an in-process Coordinator and broadcasts its
-          address over ``group``.
+          otherwise all ranks exchange setup errors and rank 0's Coordinator
+          address before connecting. All ranks must participate.
+
+        Group ranks must equal global ranks. Close the context before explicitly
+        destroying a borrowed process group.
         """
-        import torch
         import torch.distributed as dist
 
         if not dist.is_initialized():
@@ -908,7 +928,11 @@ class MooncakeContext:
 
         rank = dist.get_rank(group)
         nranks = dist.get_world_size(group)
-        pg_obj = group if group is not None else getattr(getattr(dist, "group", None), "WORLD", None)
+        checked_int("nranks", nranks, MOONCAKE_PG_MAX_RANKS, minimum=1)
+        checked_int("rank", rank, nranks - 1)
+        if group is not None and any(dist.get_global_rank(group, i) != i for i in range(nranks)):
+            raise ValueError("Mooncake requires identity mapping between group and global ranks")
+        pg_obj = group if group is not None else dist.group.WORLD
 
         backend_name = ""
         get_backend_fn = getattr(dist, "get_backend", None)
@@ -923,34 +947,47 @@ class MooncakeContext:
         # when `group` belongs to `mooncake.pg` (never force-import `mooncake.pg`
         # to avoid triggering a Torch JIT build on gloo/nccl jobs).
         pg_mod = sys.modules.get("mooncake.pg")
-        if pg_mod is not None:
+        if pg_mod is not None and (is_mooncake_backend or backend_name in ("", "undefined")):
             get_ctx_ptr = getattr(pg_mod, "get_context_ptr", None)
             get_comm_ptr = getattr(pg_mod, "get_comm_ptr", None)
-            existing_ctx = int(get_ctx_ptr()) if callable(get_ctx_ptr) else 0
+            existing_ctx = as_ptr_int(get_ctx_ptr()) if callable(get_ctx_ptr) else 0
             existing_comm = 0
             if existing_ctx != 0 and callable(get_comm_ptr) and pg_obj is not None:
                 try:
-                    existing_comm = int(get_comm_ptr(pg_obj))
+                    raw_comm = get_comm_ptr(pg_obj)
                 except TypeError:
-                    existing_comm = 0
+                    raw_comm = 0
+                existing_comm = as_ptr_int(raw_comm)
             if existing_ctx != 0 and (existing_comm != 0 or is_mooncake_backend):
-                resolved_lib_path = lib_path
-                if resolved_lib_path is None and _lib is None:
-                    mod_file = getattr(pg_mod, "__file__", None)
-                    if mod_file:
-                        sibling = Path(mod_file).with_name("libmooncake_pg.so")
-                        if sibling.is_file():
-                            resolved_lib_path = sibling
-                return cls.from_existing(
+                mod_file = getattr(pg_mod, "__file__", None)
+                if mod_file:
+                    sibling = Path(mod_file).with_name("libmooncake_pg.so")
+                    if lib_path is not None or "MOONCAKE_PG_LIB" in os.environ:
+                        try:
+                            _, _, requested = discover_mooncake_paths(explicit_lib=lib_path)
+                            if not sibling.samefile(requested):
+                                raise MooncakeRuntimeError(
+                                    f"Library {requested} conflicts with mooncake.pg library {sibling}"
+                                )
+                        except FileNotFoundError as exc:
+                            raise MooncakeRuntimeError(str(exc)) from exc
+                    lib_path = sibling
+                ctx = cls.from_existing(
                     existing_ctx,
-                    pg_comm=existing_comm if existing_comm != 0 else None,
+                    pg_comm=existing_comm or None,
                     nranks=nranks,
                     max_group_size=max_group_size,
                     coordinator_addr=coordinator_addr,
                     mooncake_root=mooncake_root,
-                    lib_path=resolved_lib_path,
+                    lib_path=lib_path,
                     _lib=_lib,
                 )
+                if ctx.rank != rank:
+                    raise MooncakeRuntimeError(
+                        f"Mooncake device rank {ctx.rank} differs from group rank {rank}"
+                    )
+                ctx._borrowed_owner = pg_obj
+                return ctx
 
         if is_mooncake_backend:
             raise MooncakeRuntimeError(
@@ -959,65 +996,23 @@ class MooncakeContext:
                 "mooncake.pg from a compatible branch or call MooncakeContext.from_existing()."
             )
 
-        src = dist.get_global_rank(group, 0) if group is not None else 0
-        device_index = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
-
-        if coordinator_addr is not None:
-            return cls.connect(
-                rank=rank,
-                nranks=nranks,
-                max_group_size=max_group_size,
-                coordinator_addr=coordinator_addr,
-                group_id=group_id,
-                host_ip=host_ip,
-                device_filter=device_filter,
-                device_index=device_index,
-                mooncake_root=mooncake_root,
-                lib_path=lib_path,
-                _lib=_lib,
-            )
-
-        if rank == 0:
-            def _bcast_addr(addr: str) -> None:
-                dist.broadcast_object_list([addr], src=src, group=group)
-
-            return cls.connect(
-                rank=rank,
-                nranks=nranks,
-                max_group_size=max_group_size,
-                coordinator_addr=None,
-                on_coordinator_ready=_bcast_addr,
-                group_id=group_id,
-                host_ip=host_ip,
-                device_filter=device_filter,
-                device_index=device_index,
-                mooncake_root=mooncake_root,
-                lib_path=lib_path,
-                _lib=_lib,
-            )
-
-        addr_box = [""]
-        dist.broadcast_object_list(addr_box, src=src, group=group)
-        coord_addr = addr_box[0]
-        if not coord_addr:
-            raise MooncakeRuntimeError("Coordinator broadcast returned empty address")
         return cls.connect(
             rank=rank,
             nranks=nranks,
             max_group_size=max_group_size,
-            coordinator_addr=coord_addr,
+            coordinator_addr=coordinator_addr,
             group_id=group_id,
             host_ip=host_ip,
             device_filter=device_filter,
-            device_index=device_index,
             mooncake_root=mooncake_root,
             lib_path=lib_path,
             _lib=_lib,
+            _process_group=pg_obj,
         )
 
     def _ensure_open(self, action: str) -> None:
-        if self._closed:
-            raise MooncakeRuntimeError(f"Cannot {action} on a closed MooncakeContext")
+        if self._state != "open":
+            raise MooncakeRuntimeError(f"Cannot {action} on a {self._state} MooncakeContext")
 
     def _require_comm(self, action: str) -> tuple[Any, ctypes.c_void_p]:
         self._ensure_open(action)
@@ -1027,7 +1022,7 @@ class MooncakeContext:
 
     @property
     def is_closed(self) -> bool:
-        return self._closed
+        return self._state == "closed"
 
     @property
     def device_handle(self) -> ctypes.c_void_p:
@@ -1052,11 +1047,12 @@ class MooncakeContext:
         self._ensure_open("query route_info")
         if self._lib is None or self._pg_ctx is None:
             raise MooncakeRuntimeError("route_info() requires a live Mooncake PG context")
+        checked_int("peer", peer, self.max_group_size - 1)
         info = _CMooncakePgDeviceRouteInfo()
         info.structSize = ctypes.sizeof(_CMooncakePgDeviceRouteInfo)
         _check_pg(
             self._lib,
-            self._lib.mooncakePgDeviceGetRouteInfo(self._pg_ctx, int(peer), ctypes.byref(info)),
+            self._lib.mooncakePgDeviceGetRouteInfo(self._pg_ctx, peer, ctypes.byref(info)),
             "mooncakePgDeviceGetRouteInfo",
         )
         return MooncakeRouteInfo(
@@ -1089,13 +1085,9 @@ class MooncakeContext:
                     raise ValueError(
                         f"Invalid link event {ev!r}; expected one of {tuple(_LINK_EVENT_MAP)}"
                     )
-            elif isinstance(ev, int) and not isinstance(ev, bool) and ev in (0, 1, 2):
-                code = ev
             else:
-                raise ValueError(
-                    f"Invalid link event {ev!r}; expected one of {tuple(_LINK_EVENT_MAP)} or 0/1/2"
-                )
-            peers.append(int(peer))
+                code = checked_int("event", ev, LINK_EVENT_FAILURE)
+            peers.append(checked_int("peer", peer, self.max_group_size - 1))
             codes.append(code)
         n = len(peers)
         peer_arr = (ctypes.c_int32 * n)(*peers)
@@ -1124,7 +1116,7 @@ class MooncakeContext:
     def peer_state(self, ranks: Sequence[int]) -> list[bool]:
         """Return whether each rank in ``ranks`` is connected and locally activatable."""
         lib, comm = self._require_comm("peer_state")
-        rlist = [int(r) for r in ranks]
+        rlist = [checked_int("rank", r, self.max_group_size - 1) for r in ranks]
         in_arr = (ctypes.c_int32 * len(rlist))(*rlist)
         out_arr = (ctypes.c_int32 * len(rlist))()
         _check_pg(
@@ -1137,7 +1129,7 @@ class MooncakeContext:
     def activate_ranks(self, ranks: Sequence[int]) -> MooncakeProposalResponse:
         """Propose activating newly joined or replacement ranks into the group view."""
         lib, comm = self._require_comm("activate_ranks")
-        rlist = [int(r) for r in ranks]
+        rlist = [checked_int("rank", r, self.max_group_size - 1) for r in ranks]
         in_arr = (ctypes.c_int32 * len(rlist))(*rlist)
         resp = _CMooncakePgProposalResponse()
         _check_pg(
@@ -1150,7 +1142,7 @@ class MooncakeContext:
     def deactivate_ranks(self, ranks: Sequence[int]) -> MooncakeProposalResponse:
         """Propose removing failed or departing ranks from the group view."""
         lib, comm = self._require_comm("deactivate_ranks")
-        rlist = [int(r) for r in ranks]
+        rlist = [checked_int("rank", r, self.max_group_size - 1) for r in ranks]
         in_arr = (ctypes.c_int32 * len(rlist))(*rlist)
         resp = _CMooncakePgProposalResponse()
         _check_pg(
@@ -1194,22 +1186,24 @@ class MooncakeContext:
         self._ensure_open("allocate DTS window")
         if self._lib is None or self._pg_ctx is None:
             raise MooncakeRuntimeError("alloc_window() requires a live Mooncake PG context")
-        if nbytes <= 0:
-            raise ValueError(f"nbytes must be positive, got {nbytes}")
-        if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        checked_int("nbytes", nbytes, _SIZE_MAX, minimum=1)
+        checked_int("alignment", alignment, _SIZE_MAX, minimum=1)
+        if alignment & (alignment - 1):
             raise ValueError(f"alignment must be a positive power of two, got {alignment}")
         slice_handle = ctypes.c_void_p()
         _check_pg(
             self._lib,
             self._lib.mooncakePgDeviceAllocRegion(
                 self._pg_ctx,
-                int(nbytes),
-                int(alignment),
+                nbytes,
+                alignment,
                 1 if is_local_staging else 0,
                 ctypes.byref(slice_handle),
             ),
             "mooncakePgDeviceAllocRegion",
         )
+        if not slice_handle:
+            raise MooncakeRuntimeError("mooncakePgDeviceAllocRegion returned a null slice")
         addr = ctypes.c_void_p()
         offset = ctypes.c_uint64(0)
         size = ctypes.c_uint64(0)
@@ -1224,19 +1218,19 @@ class MooncakeContext:
                 ),
                 "mooncakePgDeviceSliceInfo",
             )
+            win = MooncakeWindow(
+                data_ptr=addr,
+                region_offset=offset.value,
+                nbytes=size.value,
+                device_id=self.device_index,
+                is_local_staging=is_local_staging,
+                _slice_handle=slice_handle,
+                _lib=self._lib,
+                _owner_ctx=self,
+            )
         except Exception:
             self._lib.mooncakePgDeviceFreeRegion(slice_handle)
             raise
-        win = MooncakeWindow(
-            data_ptr=addr,
-            region_offset=int(offset.value),
-            nbytes=int(size.value),
-            device_id=self.device_index,
-            is_local_staging=is_local_staging,
-            _slice_handle=slice_handle,
-            _lib=self._lib,
-            _owner_ctx=self,
-        )
         self._windows.add(win)
         return win
 
@@ -1264,48 +1258,28 @@ class MooncakeContext:
         )
 
     def close(self) -> None:
-        if self._closed:
+        """Retry cleanup on failure. Never reuse a partially destroyed context."""
+        if self.is_closed:
             return
-        first_err: Exception | None = None
+        self._state = "closing"
         for win in list(self._windows):
-            try:
-                win.close()
-            except Exception as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
-        self._windows.clear()
-
-        if self._lib is not None and self._owns_ctx:
-            if self._pg_comm is not None and self._pg_comm.value:
-                comm = self._pg_comm
-                self._pg_comm = None
-                try:
-                    _check_pg(self._lib, self._lib.mooncakePgCommDestroy(comm), "mooncakePgCommDestroy")
-                except Exception as exc:
-                    if first_err is None:
-                        first_err = exc
-            if self._pg_ctx is not None and self._pg_ctx.value:
-                ctx = self._pg_ctx
-                self._pg_ctx = None
-                try:
-                    _check_pg(
-                        self._lib,
-                        self._lib.mooncakePgContextDestroy(ctx),
-                        "mooncakePgContextDestroy",
-                    )
-                except Exception as exc:
-                    if first_err is None:
-                        first_err = exc
-        else:
-            self._pg_comm = None
-            self._pg_ctx = None
-        self._closed = True
-        if first_err is not None:
-            raise first_err
+            win.close()
+        if self._owns_ctx and self._pg_comm is not None:
+            _check_pg(
+                self._lib, self._lib.mooncakePgCommDestroy(self._pg_comm), "mooncakePgCommDestroy"
+            )
+        self._pg_comm = None
+        if self._owns_ctx and self._pg_ctx is not None:
+            _check_pg(
+                self._lib, self._lib.mooncakePgContextDestroy(self._pg_ctx), "mooncakePgContextDestroy"
+            )
+        self._pg_ctx = None
+        self._device_handle = ctypes.c_void_p()
+        self._borrowed_owner = None
+        self._state = "closed"
 
     def __enter__(self) -> MooncakeContext:
+        self._ensure_open("enter")
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

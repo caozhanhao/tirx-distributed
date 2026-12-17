@@ -9,11 +9,11 @@ zero duplicate Coordinator, zero communicator teardown on survivors):
 2. **Elastic scale-up** ``{0, 1} -> {0, 1, 2}``: rank 2 joins dynamically via
    ``is_extension=True`` + ``ctx.join()`` while ranks 0 & 1 call
    ``ctx.activate_ranks([2])``; AllReduce = ``1 + 2 + 3 = 6``.
-3. **Hard crash + device-side timeout + control-plane reconciliation**:
+3. **Hard crash + device-side fault detection + control-plane reconciliation**:
    - Rank 1 exits abruptly via ``os._exit(0)``.
-   - Survivors ``{0, 2}`` launch the same kernel with finite ``timeout_ticks``;
-     ``D.mooncake.wait_signal`` returns ``SIGNAL_TIMED_OUT`` cleanly (no GPU hang)
-     and records ``failed_peers == [0, 1, 0]``.
+   - Survivors ``{0, 2}`` launch the same kernel with finite ``timeout_ticks``.
+     Either ``put`` fails and skips the wait (e.g. HostProxy or RDMA), or ``put``
+     succeeds and ``wait_signal`` times out (e.g. P2P). Both yield ``failed_peers == [0, 1, 0]``.
    - Survivors push positive/negative link evidence via
      ``ctx.push_link_events(...)`` and call ``ctx.sync_after_failure()``;
      the Coordinator automatically reconciles the failure and deactivates rank 1
@@ -32,7 +32,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
-import socket
 import sys
 import time
 from pathlib import Path
@@ -42,9 +41,13 @@ import tirx_distributed as D
 
 try:
     from .._common import detect_cuda_arch
+    from ._elastic import run_elastic_workers
 except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    _here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(_here.parent))
+    sys.path.insert(0, str(_here))
     from _common import detect_cuda_arch
+    from _elastic import run_elastic_workers
 
 MAX_RANKS = 3
 NUMEL = 4096
@@ -63,8 +66,8 @@ def build_kernel(
 ):
     from tvm_tirx.script import tirx as T
 
-    if transfer_lanes <= 0:
-        raise ValueError(f"transfer_lanes must be positive, got {transfer_lanes}")
+    if not 1 <= transfer_lanes <= 32:
+        raise ValueError(f"transfer_lanes must be in [1, 32], got {transfer_lanes}")
     cfg = backend_config or D.mooncake.backend_config(arch=arch)
     msg_bytes = numel * 4  # float32
     send_lanes = min(transfer_lanes, block_size)
@@ -81,8 +84,7 @@ def build_kernel(
         active_mask: T.Tensor((max_ranks,), "int32"),
         expected_sig: T.Tensor((max_ranks,), "int64"),
         out: T.Tensor((numel,), "float32"),
-        failed_peers: T.Tensor((max_ranks,), "int32"),
-        status: T.Tensor((1,), "int32"),
+        status: T.Tensor((2, max_ranks), "int32"),
         rank: T.int32,
         timeout_ticks: T.int64,
     ):
@@ -98,15 +100,7 @@ def build_kernel(
         my_slot_off = recv_base + T.cast(rank, "uint64") * msg_bytes
         my_sig_off = sig_base + T.cast(rank, "uint64") * 8
 
-        # 1. Clear per-peer failure flags, then publish our contribution to every
-        #    active peer (including self) via fused put + attached signal-add(1)
-        #    (threads 0..send_lanes-1 own transfer_lane 0..send_lanes-1).
-        for pi in range(n_peer_iters):
-            p = tid + pi * block_size
-            if p < max_ranks:
-                failed_peers[p] = 0
-        T.cuda.cta_sync()
-
+        # 1. Each sending thread owns one lane. Record put and wait results separately.
         if tid < send_lanes:
             src_ptr = D.mooncake.local_ptr(handle, send_base)
             for pi in range(n_lane_iters):
@@ -126,8 +120,7 @@ def build_kernel(
                             timeout_ticks=timeout_u64,
                             wait=True,
                         )
-                        if put_rc != 0:
-                            failed_peers[peer] = 1
+                        status[0, peer] = put_rc
         T.cuda.cta_sync()
 
         # 2. Wait in parallel for every active peer's signal slot to reach
@@ -137,7 +130,7 @@ def build_kernel(
             peer = tid + pi * block_size
             if peer < max_ranks:
                 if active_mask[peer] != 0:
-                    if failed_peers[peer] != 0:
+                    if status[0, peer] != 0:
                         local_err = 1
                     else:
                         peer_sig_ptr = D.mooncake.local_ptr(
@@ -150,12 +143,10 @@ def build_kernel(
                         if wrc == 0:
                             expected_sig[peer] = target
                         else:
-                            failed_peers[peer] = 1
+                            status[1, peer] = wrc
                             local_err = 1
 
         any_err = T.cuda.syncthreads_or(local_err)
-        if tid == 0:
-            status[0] = T.if_then_else(any_err != 0, T.int32(1), T.int32(0))
 
         # 3. Reduce across all active peers if every active peer arrived in time.
         if any_err == 0:
@@ -217,8 +208,7 @@ class _WorkerSession:
         mask = [1 if active else 0 for active in self.ctx.active_ranks()]
         active_mask = torch.tensor(mask, dtype=torch.int32, device="cuda")
         out = torch.empty((NUMEL,), dtype=torch.float32, device="cuda")
-        failed = torch.full((MAX_RANKS,), -1, dtype=torch.int32, device="cuda")
-        status = torch.full((1,), -1, dtype=torch.int32, device="cuda")
+        status = torch.zeros((2, MAX_RANKS), dtype=torch.int32, device="cuda")
         timeout_ticks = self.ctx.ms_to_ticks(timeout_ms)
 
         with tvm_ffi.use_torch_stream(torch.cuda.stream(torch.cuda.current_stream())):
@@ -230,13 +220,12 @@ class _WorkerSession:
                 active_mask,
                 self.expected_sig,
                 out,
-                failed,
                 status,
                 self.rank,
                 timeout_ticks,
             )
         torch.cuda.synchronize()
-        return int(status.item()), failed.cpu().tolist(), out.cpu(), mask
+        return status.tolist(), out.cpu(), mask
 
     def run_allreduce(
         self,
@@ -249,13 +238,14 @@ class _WorkerSession:
     ) -> None:
         import torch
 
-        st, failed, out, mask = self._launch(value=value, timeout_ms=timeout_ms)
-        assert st == D.mooncake.SIGNAL_REACHED, f"rank={self.rank} {label} status={st} failed={failed}"
-        assert mask == expected_mask, f"rank={self.rank} {label} mask={mask} != {expected_mask}"
-        assert torch.allclose(out, torch.full((NUMEL,), expected_sum)), (
-            f"rank={self.rank} {label} mismatch: expected {expected_sum}, "
-            f"max_diff={(out - expected_sum).abs().max().item()}"
-        )
+        (put, wait), out, mask = self._launch(value=value, timeout_ms=timeout_ms)
+        if any(put) or any(wait) or mask != expected_mask:
+            raise RuntimeError(f"rank={self.rank} {label} put={put} wait_signal={wait} mask={mask}")
+        if not torch.allclose(out, torch.full_like(out, expected_sum)):
+            raise RuntimeError(
+                f"rank={self.rank} {label} expected {expected_sum}, "
+                f"max_diff={(out - expected_sum).abs().max().item()}"
+            )
         # Feed positive link evidence for all active remote peers to the control plane.
         self.ctx.push_link_events(
             {p: "success" for p, active in enumerate(mask) if active and p != self.rank}
@@ -264,11 +254,22 @@ class _WorkerSession:
     def run_expect_timeout(
         self, *, value: float, dead_rank: int, timeout_ms: float = 1500
     ) -> tuple[list[int], list[int]]:
-        st, failed, _out, mask = self._launch(value=value, timeout_ms=timeout_ms)
-        assert st == D.mooncake.SIGNAL_TIMED_OUT, (
-            f"rank={self.rank} expected timeout after rank {dead_rank} crash, got status={st}"
-        )
-        assert failed[dead_rank] == 1, f"rank={self.rank} expected failed[{dead_rank}]=1, got {failed}"
+        (put, wait), _, mask = self._launch(value=value, timeout_ms=timeout_ms)
+        failed = [int(p != 0 or w != 0) for p, w in zip(put, wait)]
+        expected = [int(peer == dead_rank) for peer in range(MAX_RANKS)]
+        if failed != expected or (put[dead_rank], wait[dead_rank]) not in (
+            (0, D.mooncake.SIGNAL_TIMED_OUT),
+            (D.mooncake.TRANSFER_ROUTE_UNAVAILABLE, 0),
+            (D.mooncake.TRANSFER_TIMED_OUT, 0),
+            (D.mooncake.TRANSFER_FAILED, 0),
+        ):
+            raise RuntimeError(
+                f"rank={self.rank} expected a put failure or wait_signal timeout only for peer {dead_rank}, "
+                f"got put={put} wait_signal={wait} failed_peers={failed}"
+            )
+        if self.rank == 0:
+            cause = f"put rc={put[dead_rank]}" if put[dead_rank] else "wait_signal timed out"
+            print(f"[PASS] Phase 3a (fault detection): AllReduce {cause}, failed_peers={failed}")
         return failed, mask
 
     def admit_rank(self, peer: int) -> None:
@@ -278,7 +279,8 @@ class _WorkerSession:
             desc=f"rank {self.rank} waiting for peer {peer}",
         )
         resp = self.ctx.activate_ranks([peer])
-        assert resp.applied, f"rank={self.rank} activate_ranks([{peer}]) failed: {resp}"
+        if not resp.applied:
+            raise RuntimeError(f"rank={self.rank} activate_ranks([{peer}]) failed: {resp}")
 
     def reconcile_failure(self, failed: list[int], mask: list[int]) -> None:
         import torch
@@ -293,10 +295,8 @@ class _WorkerSession:
             }
         )
         sync_resp = self.ctx.sync_after_failure()
-        assert sync_resp.status in (
-            D.mooncake.SYNC_RECONCILED,
-            D.mooncake.SYNC_NO_PENDING,
-        ), f"rank={self.rank} sync_after_failure failed: {sync_resp}"
+        if sync_resp.status not in (D.mooncake.SYNC_RECONCILED, D.mooncake.SYNC_NO_PENDING):
+            raise RuntimeError(f"rank={self.rank} sync_after_failure failed: {sync_resp}")
         # Reset deactivated slots so any stray signal from a crashed incarnation
         # cannot cause a false wakeup when a replacement joins that rank.
         for p, active in enumerate(self.ctx.active_ranks()):
@@ -379,14 +379,13 @@ def _open_session(
 def _run_survivor_recovery(session: _WorkerSession, events: dict[str, Any]) -> None:
     """Shared Phases 3a -> 3b -> 4 flow for surviving ranks {0, 2}."""
     rank = session.rank
-    assert events["rank1_reaped"].wait(timeout=60.0)
+    if not events["rank1_reaped"].wait(timeout=60.0):
+        raise TimeoutError("Timed out waiting for rank1_reaped")
 
-    # Phase 3a: Detect dead rank 1 via device wait_signal timeout (no GPU hang).
+    # Phase 3a: Only the crashed peer should fail.
     failed, mask = session.run_expect_timeout(
         value=float(rank + 1), dead_rank=BROKEN_RANK
     )
-    if rank == 0:
-        print(f"[PASS] Phase 3a (fault detection): GPU wait_signal timed out, failed_peers={failed}")
 
     # Phase 3b: Report link evidence to control plane -> Coordinator auto-deactivates rank 1,
     # and continue on degraded {0, 2}.
@@ -455,7 +454,8 @@ def extension_worker(
 ) -> None:
     """Late-joining rank 2: joins in Phase 2, then survives Phase 3 & Phase 4."""
     def _body() -> None:
-        assert events["start_extension"].wait(timeout=60.0)
+        if not events["start_extension"].wait(timeout=60.0):
+            raise TimeoutError("Timed out waiting for start_extension")
         with _open_session(
             rank,
             nranks=MAX_RANKS,
@@ -477,7 +477,8 @@ def replacement_worker(
 ) -> None:
     """Fresh replacement rank 1: joins in Phase 4 contributing 10.0."""
     def _body() -> None:
-        assert events["start_replacement"].wait(timeout=60.0)
+        if not events["start_replacement"].wait(timeout=60.0):
+            raise TimeoutError("Timed out waiting for start_replacement")
         with _open_session(
             rank,
             nranks=MAX_RANKS,
@@ -493,15 +494,8 @@ def replacement_worker(
     _run_role("replacement", rank, result_queue, _body)
 
 
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def main() -> None:
     import torch
-    import torch.multiprocessing as mp
 
     if torch.cuda.device_count() < MAX_RANKS:
         raise RuntimeError(
@@ -509,38 +503,7 @@ def main() -> None:
             f"found {torch.cuda.device_count()}"
         )
 
-    master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-    master_port = int(os.environ.get("MASTER_PORT", str(_find_free_port())))
-
-    mp_ctx = mp.get_context("spawn")
-    result_queue = mp_ctx.Queue()
-    events = {
-        name: mp_ctx.Event()
-        for name in ("start_extension", "rank1_reaped", "start_replacement")
-    }
-
-    p0 = mp_ctx.Process(target=primary_worker, args=(0, master_addr, master_port, events, result_queue))
-    p1 = mp_ctx.Process(target=primary_worker, args=(1, master_addr, master_port, events, result_queue))
-    p2 = mp_ctx.Process(target=extension_worker, args=(2, master_addr, master_port, events, result_queue))
-    p1_rep = mp_ctx.Process(
-        target=replacement_worker, args=(1, master_addr, master_port, events, result_queue)
-    )
-
-    for proc in (p0, p1, p2, p1_rep):
-        proc.start()
-
-    # Reap crashed rank 1 before survivors launch Phase 3a so its process is genuinely gone.
-    p1.join(timeout=180.0)
-    assert p1.exitcode == 0, f"original rank 1 exited unexpectedly with code {p1.exitcode}"
-    events["rank1_reaped"].set()
-
-    for name, proc in (("p0", p0), ("p2", p2), ("p1_rep", p1_rep)):
-        proc.join(timeout=240.0)
-        assert proc.exitcode == 0, f"{name} failed with exitcode={proc.exitcode}"
-
-    results = [result_queue.get(timeout=5.0) for _ in range(4)]
-    for role, rank, status in results:
-        assert status in ("ok", "crashed_intentionally"), f"Worker ({role}, {rank}) failed: {status}"
+    run_elastic_workers(primary_worker, extension_worker, replacement_worker)
     print("[PASS] examples/mooncake/allreduce_elastic.py: all 4 elastic + fault-tolerance phases succeeded")
 
 

@@ -14,6 +14,7 @@ The offline cases use the standard library. Native compilation tests use
 `CXX`, then `g++` or `clang++`, and temporary cache directories. They skip
 if no compiler is configured or found. The CUDA specialization matrix checks the Python
 emitters and their ABI projections without invoking a CUDA compiler.
+Mooncake tests cover path discovery, CUDA emitters and the host runtime with a mock PG library.
 
 ## CUDA source generation
 
@@ -27,7 +28,8 @@ python3 -m unittest tests.test_tirx_integration -v
 
 The tests enable `TVM_TIRX_COMPILE_FORCE_FALLBACK=1` locally and specify
 `sm_90a`. This checks TIRx tracing, IR, helper definitions and call sites.
-Compilation against NCCL headers and device execution still need a CUDA host.
+The Mooncake examples also compile to CUDA source without loading Mooncake PG.
+Compilation against vendor headers and device execution still need a CUDA host.
 
 ## Multi-GPU
 

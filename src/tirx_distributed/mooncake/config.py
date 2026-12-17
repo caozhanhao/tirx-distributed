@@ -19,6 +19,7 @@ from tirx_distributed.common.cuda_codegen import register_cuda_header_tag
 from tirx_distributed.nccl.config import (
     GinBackend,
     _GIN_BACKEND_MACROS,
+    _has_nccl_device_header,
     discover_nccl_paths,
 )
 
@@ -29,6 +30,7 @@ _MOONCAKE_DEVICE_HEADER_SNIPPET = """\
 
 _DEVICE_HEADER_REL = Path("device_comm") / "mooncake_pg_device.cuh"
 _TE_HEADER_REL = Path("transport") / "device" / "device_ops.cuh"
+_SYSTEM_ROOTS = (Path("/usr/local"), Path("/usr"))
 
 
 def _has_pg_device_header(path: Path) -> bool:
@@ -46,7 +48,7 @@ def _find_pg_so_in_dir(lib_dir: Path) -> Path | None:
         cand = lib_dir / name
         if cand.is_file():
             return cand
-    matches = sorted(lib_dir.glob("libmooncake_pg.so.*"))
+    matches = sorted(p for p in lib_dir.glob("libmooncake_pg.so.*") if p.is_file())
     return matches[0] if matches else None
 
 
@@ -73,7 +75,7 @@ def _candidate_mooncake_roots(explicit_root: str | os.PathLike[str] | None) -> l
     if env_root := os.environ.get("MOONCAKE_ROOT"):
         roots.append(Path(env_root).expanduser())
     roots.extend(_mooncake_package_dirs())
-    roots.extend([Path(sys.prefix), Path("/usr/local"), Path("/usr")])
+    roots.extend([Path(sys.prefix), *_SYSTEM_ROOTS])
 
     seen: set[str] = set()
     unique: list[Path] = []
@@ -94,44 +96,34 @@ def discover_mooncake_paths(
 ) -> tuple[Path | None, Path | None, Path | None]:
     """Locate ``(pg_include_dir, te_include_dir, libmooncake_pg_path)``.
 
-    Any component may be overridden via explicit arguments or environment
-    variables (``MOONCAKE_PG_INCLUDE_DIR``, ``MOONCAKE_TE_INCLUDE_DIR``,
-    ``MOONCAKE_PG_LIB``, ``MOONCAKE_BUILD_DIR``, ``MOONCAKE_ROOT``).
+    Explicit includes and library paths (arguments or ``MOONCAKE_PG_INCLUDE_DIR``,
+    ``MOONCAKE_TE_INCLUDE_DIR``, ``MOONCAKE_PG_LIB``) must exist. ``MOONCAKE_BUILD_DIR``
+    and ``MOONCAKE_ROOT`` are search hints for unspecified components.
     """
     pg_inc: Path | None = None
     te_inc: Path | None = None
     pg_lib: Path | None = None
 
+    if explicit_pg_include is None:
+        explicit_pg_include = os.environ.get("MOONCAKE_PG_INCLUDE_DIR")
+    if explicit_te_include is None:
+        explicit_te_include = os.environ.get("MOONCAKE_TE_INCLUDE_DIR")
+    if explicit_lib is None:
+        explicit_lib = os.environ.get("MOONCAKE_PG_LIB")
+
     if explicit_pg_include is not None:
-        cand = Path(explicit_pg_include).expanduser()
-        if cand.is_dir():
-            pg_inc = cand
-    elif env_pg := os.environ.get("MOONCAKE_PG_INCLUDE_DIR"):
-        cand = Path(env_pg).expanduser()
-        if cand.is_dir():
-            pg_inc = cand
-
+        pg_inc = Path(explicit_pg_include).expanduser()
+        if not explicit_pg_include or not _has_pg_device_header(pg_inc):
+            raise FileNotFoundError(f"Missing Mooncake PG header: {pg_inc / _DEVICE_HEADER_REL}")
     if explicit_te_include is not None:
-        cand = Path(explicit_te_include).expanduser()
-        if cand.is_dir():
-            te_inc = cand
-    elif env_te := os.environ.get("MOONCAKE_TE_INCLUDE_DIR"):
-        cand = Path(env_te).expanduser()
-        if cand.is_dir():
-            te_inc = cand
-
+        te_inc = Path(explicit_te_include).expanduser()
+        if not explicit_te_include or not _has_te_device_header(te_inc):
+            raise FileNotFoundError(f"Missing Mooncake TE header: {te_inc / _TE_HEADER_REL}")
     if explicit_lib is not None:
         cand = Path(explicit_lib).expanduser()
-        if cand.is_file():
-            pg_lib = cand
-        elif cand.is_dir():
-            pg_lib = _find_pg_so_in_dir(cand)
-    elif env_lib := os.environ.get("MOONCAKE_PG_LIB"):
-        cand = Path(env_lib).expanduser()
-        if cand.is_file():
-            pg_lib = cand
-        elif cand.is_dir():
-            pg_lib = _find_pg_so_in_dir(cand)
+        pg_lib = cand if cand.is_file() else _find_pg_so_in_dir(cand)
+        if not explicit_lib or pg_lib is None:
+            raise FileNotFoundError(f"Cannot find libmooncake_pg.so at {explicit_lib!r}")
 
     roots = _candidate_mooncake_roots(explicit_root)
 
@@ -185,7 +177,7 @@ def backend_config(
     enable_rdma: bool = True,
     enable_nccl_device: bool = False,
     nccl_include: str | os.PathLike[str] | None = None,
-    gin_backends: Iterable[GinBackend] | None = ("gdaki",),
+    gin_backends: Iterable[GinBackend] | None = None,
     std: str = "c++17",
     fast_math: bool = True,
     extra_nvcc: Sequence[str] = (),
@@ -210,7 +202,14 @@ def backend_config(
 
     if enable_nccl_device:
         nvcc_flags.append("-DUSE_NCCL_DEVICE=1")
-        n_inc, _ = discover_nccl_paths(explicit_include=nccl_include)
+        if nccl_include is None:
+            nccl_include = os.environ.get("NCCL_INCLUDE_DIR")
+        if nccl_include is None:
+            n_inc, _ = discover_nccl_paths()
+        else:
+            n_inc = Path(nccl_include).expanduser()
+            if not nccl_include or not _has_nccl_device_header(n_inc):
+                raise FileNotFoundError(f"Missing NCCL device headers in {n_inc}")
         if n_inc is not None:
             nvcc_flags.append(f"-I{n_inc}")
         if gin_backends is not None:

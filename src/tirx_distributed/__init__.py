@@ -15,6 +15,7 @@ exposes direct, first-class TIRx bindings per communication library:
   - ``D.nccl.barrier.{lsa_sync,gin_sync,sync}`` (one-shot LSA / GIN / hybrid barriers)
   - ``D.nccl.backend_config(...)`` + on-demand compiled host shim
     (``D.nccl.NcclContext`` / ``D.nccl.NcclWindow``)
+* ``D.mooncake`` — experimental thread-level transfers and elastic groups over Mooncake PG.
 * Kernels compile directly with stock ``txl.Kernel.compile()`` or
   ``tvm_tirx.compile(...)``.
 """

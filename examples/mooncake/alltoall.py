@@ -14,7 +14,7 @@ Run::
     MOONCAKE_ROOT=/path/to/Mooncake \\
       torchrun --standalone --nproc_per_node=2 examples/mooncake/alltoall.py
 
-    # Force RDMA (IBGDA) or HostProxy route on a single node:
+    # Prefer RDMA (IBGDA) with HostProxy fallback on a single node:
     MOONCAKE_PG_DISABLE_P2P_ROUTE=1 MOONCAKE_PG_DISABLE_RDMA_ROUTE=0 \\
       MOONCAKE_ROOT=/path/to/Mooncake \\
       torchrun --standalone --nproc_per_node=2 examples/mooncake/alltoall.py
@@ -43,10 +43,11 @@ def build_kernel(
     arch: str = "sm_90a",
     backend_config: dict | None = None,
 ):
+    if not 1 <= transfer_lanes <= DEFAULT_TRANSFER_LANES:
+        raise ValueError(f"transfer_lanes must be in [1, 32], got {transfer_lanes}")
     from tvm_tirx.script import tirx as T
 
-    if transfer_lanes <= 0 or transfer_lanes > 1024:
-        raise ValueError(f"transfer_lanes must be in (0, 1024], got {transfer_lanes}")
+    max_ranks = D.mooncake.MOONCAKE_PG_MAX_RANKS
     cfg = backend_config or D.mooncake.backend_config(arch=arch)
 
     @T.function
@@ -59,7 +60,8 @@ def build_kernel(
         nranks: T.int32,
         chunk_bytes: T.int64,
         target_sig: T.int64,
-        status: T.Tensor((2,), "int32"),
+        timeout_ticks: T.int64,
+        status: T.Tensor((2, max_ranks), "int32"),
     ):
         T.device_entry(
             launch=T.cuda.LaunchConfig(grid=1, block=transfer_lanes),
@@ -74,43 +76,43 @@ def build_kernel(
         dst_slot_off = recv_base + T.cast(rank, "uint64") * nbytes
         remote_sig_off = sig_base + T.cast(rank, "uint64") * 8
 
-        # 0. Initialize kernel status words.
-        if tid == 0:
-            status[0] = 0
-            status[1] = 0
-        T.cuda.cta_sync()
+        timeout_u64 = T.cast(timeout_ticks, "uint64")
 
         # 1. Push send[peer] -> peer's recv[rank] and increment peer's sig[rank].
         #    Unified across self, P2P, RDMA, NCCL Device, and HostProxy routes;
         #    each thread tid exclusively owns transfer_lane=tid.
+        lane_rc: T.int32 = 0
         for pi in range(T.ceildiv(nranks, transfer_lanes)):
             peer = tid + pi * transfer_lanes
             if peer < nranks:
-                src_ptr = D.mooncake.local_ptr(handle, send_base + T.cast(peer, "uint64") * nbytes)
-                put_rc = D.mooncake.put(
-                    handle,
-                    peer,
-                    src_ptr,
-                    dst_slot_off,
-                    nbytes,
-                    transfer_lane=tid,
-                    signal_action="add",
-                    signal_offset=remote_sig_off,
-                    signal_value=1,
-                    wait=True,
-                )
-                if put_rc != 0:
-                    status[0] = put_rc
+                # A timed-out HostProxy ticket can still own this lane.
+                if lane_rc == 0:
+                    src_ptr = D.mooncake.local_ptr(handle, send_base + T.cast(peer, "uint64") * nbytes)
+                    lane_rc = D.mooncake.put(
+                        handle,
+                        peer,
+                        src_ptr,
+                        dst_slot_off,
+                        nbytes,
+                        transfer_lane=tid,
+                        signal_action="add",
+                        signal_offset=remote_sig_off,
+                        signal_value=1,
+                        timeout_ticks=timeout_u64,
+                        wait=True,
+                    )
+                    status[0, peer] = lane_rc
         T.cuda.cta_sync()
 
         # 2. Wait in parallel until every peer's signal slot sig[peer] reaches target_sig.
         for pi in range(T.ceildiv(nranks, transfer_lanes)):
             peer = tid + pi * transfer_lanes
             if peer < nranks:
-                sig_ptr = D.mooncake.local_ptr(handle, sig_base + T.cast(peer, "uint64") * 8)
-                wrc = D.mooncake.wait_signal(sig_ptr, T.cast(target_sig, "uint64"))
-                if wrc != 0:
-                    status[1] = wrc
+                if status[0, peer] == 0:
+                    sig_ptr = D.mooncake.local_ptr(handle, sig_base + T.cast(peer, "uint64") * 8)
+                    status[1, peer] = D.mooncake.wait_signal(
+                        sig_ptr, T.cast(target_sig, "uint64"), timeout_ticks=timeout_u64
+                    )
 
     return alltoall_mooncake
 
@@ -159,12 +161,15 @@ def main() -> None:
                 )
                 all_offs = torch.empty((world_size, 2), dtype=torch.int64, device="cuda")
                 dist.all_gather_into_tensor(all_offs, local_offs, group=group)
-                assert (all_offs == local_offs).all(), f"Non-symmetric DTS offsets: {all_offs.tolist()}"
+                if not (all_offs == local_offs).all():
+                    raise RuntimeError(f"Non-symmetric DTS offsets: {all_offs.tolist()}")
 
                 send = torch.from_dlpack(send_win.view(shape, dtype))
                 recv = torch.from_dlpack(recv_win.view(shape, dtype))
                 sig = torch.from_dlpack(sig_win.view((world_size,), torch.int64))
-                status = torch.full((2,), -1, dtype=torch.int32, device="cuda")
+                status = torch.full(
+                    (2, D.mooncake.MOONCAKE_PG_MAX_RANKS), -1, dtype=torch.int32, device="cuda"
+                )
                 try:
                     torch.manual_seed(4000 + rank)
                     torch.randn(shape, dtype=dtype, device="cuda", out=send)
@@ -189,16 +194,19 @@ def main() -> None:
                             world_size,
                             chunk_bytes,
                             target_sig,
+                            ctx.ms_to_ticks(10_000),
                             status,
                         )
                     torch.cuda.synchronize()
-                    assert int(status[0].item()) == D.mooncake.TRANSFER_SUCCEEDED, (
-                        f"rank={rank} put status={int(status[0].item())}"
-                    )
-                    assert int(status[1].item()) == D.mooncake.SIGNAL_REACHED, (
-                        f"rank={rank} wait_signal status={int(status[1].item())}"
-                    )
-                    assert torch.equal(recv, ref), f"rank={rank} mismatch"
+                    failures = [
+                        f"peer={peer} {op} rc={rc}" if rc != -1 else f"peer={peer} {op} skipped"
+                        for op, codes in zip(("put", "wait_signal"), status[:, :world_size].tolist())
+                        for peer, rc in enumerate(codes) if rc
+                    ]
+                    if failures:
+                        raise RuntimeError(f"rank={rank} " + ", ".join(failures))
+                    if not torch.equal(recv, ref):
+                        raise RuntimeError(f"rank={rank} All-to-All reference mismatch")
 
                     direct_peers = sum(
                         1

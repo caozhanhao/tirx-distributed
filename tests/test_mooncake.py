@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import importlib.machinery
+import io
 import os
 import sys
 import tempfile
+import threading
 import typing
 import unittest
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 if __package__:
@@ -26,6 +33,8 @@ class _FakePgLib:
     def __init__(self, *, fail_op: str | None = None, direct: bool = True) -> None:
         self.fail_op = fail_op
         self.direct = direct
+        self.rank = 0
+        self.version = mc_runtime.MOONCAKE_PG_DEVICE_API_VERSION
         self.calls: list[tuple[str, tuple]] = []
         self.next_slice_id = 100
         self.next_offset = 4096
@@ -67,6 +76,7 @@ class _FakePgLib:
 
     def mooncakePgContextInitialize(self, ctx, rank, world_size) -> int:
         self.calls.append(("ContextInitialize", (ctx.value, rank, world_size)))
+        self.rank = rank
         return self._maybe_fail("ContextInitialize")
 
     def mooncakePgContextLaunchCoordinator(self, ctx, buf, buf_size) -> int:
@@ -191,8 +201,8 @@ class _FakePgLib:
         rc = self._maybe_fail("DeviceGetInfo")
         if rc == 0:
             info = out_info._obj
-            info.version = mc_runtime.MOONCAKE_PG_DEVICE_API_VERSION
-            info.rank = 0
+            info.version = self.version
+            info.rank = self.rank
             info.maxWorldSize = 3
             info.deviceIndex = 3
             info.maxTransferLanes = 32
@@ -238,8 +248,10 @@ class _FakePgLib:
     def mooncakePgDeviceFreeRegion(self, slice_handle) -> int:
         sid = slice_handle.value
         self.calls.append(("FreeRegion", (sid,)))
-        self.freed_slices.append(sid)
-        return self._maybe_fail("FreeRegion")
+        rc = self._maybe_fail("FreeRegion")
+        if rc == 0:
+            self.freed_slices.append(sid)
+        return rc
 
     def mooncakePgDevicePushLinkEvents(self, ctx, peers_arr, events_arr, count) -> int:
         pairs = tuple((int(peers_arr[i]), int(events_arr[i])) for i in range(count))
@@ -248,13 +260,17 @@ class _FakePgLib:
 
     def mooncakePgCommDestroy(self, comm) -> int:
         self.calls.append(("CommDestroy", (comm.value,)))
-        self.destroyed_comms.append(comm.value)
-        return self._maybe_fail("CommDestroy")
+        rc = self._maybe_fail("CommDestroy")
+        if rc == 0:
+            self.destroyed_comms.append(comm.value)
+        return rc
 
     def mooncakePgContextDestroy(self, ctx) -> int:
         self.calls.append(("ContextDestroy", (ctx.value,)))
-        self.destroyed_ctxs.append(ctx.value)
-        return self._maybe_fail("ContextDestroy")
+        rc = self._maybe_fail("ContextDestroy")
+        if rc == 0:
+            self.destroyed_ctxs.append(ctx.value)
+        return rc
 
 
 class TestMooncakeConfig(unittest.TestCase):
@@ -280,6 +296,16 @@ class TestMooncakeConfig(unittest.TestCase):
                 self.assertEqual(found_pg, pg_inc)
                 self.assertEqual(found_te, te_inc)
                 self.assertEqual(found_lib, lib_so)
+
+                for arg, env in (
+                    ("mooncake_pg_include", "MOONCAKE_PG_INCLUDE_DIR"),
+                    ("mooncake_te_include", "MOONCAKE_TE_INCLUDE_DIR"),
+                ):
+                    with self.subTest(arg=arg), self.assertRaises(FileNotFoundError):
+                        mc_config.backend_config(mooncake_root=root, **{arg: root})
+                    with mock.patch.dict(os.environ, {env: str(root / "missing")}):
+                        with self.subTest(env=env), self.assertRaises(FileNotFoundError):
+                            mc_config.backend_config(mooncake_root=root)
 
                 cfg = mc_config.backend_config(
                     arch="sm_90a",
@@ -332,6 +358,7 @@ class TestMooncakeConfig(unittest.TestCase):
                     mock.patch.object(Path, "home", return_value=fake_home),
                     mock.patch.object(mc_config, "_mooncake_package_dirs", return_value=[]),
                     mock.patch.object(sys, "prefix", str(base / "empty_prefix")),
+                    mock.patch.object(mc_config, "_SYSTEM_ROOTS", ()),
                 ):
                     pg_inc, te_inc, pg_lib = mc_config.discover_mooncake_paths()
                     self.assertNotEqual(pg_inc, mc_home / "mooncake-pg" / "include")
@@ -353,32 +380,48 @@ class TestMooncakeConfig(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, clean_env, clear=True),
                 mock.patch("importlib.util.find_spec", return_value=fake_spec),
+                mock.patch("ctypes.CDLL", side_effect=AssertionError("Unexpected loader fallback")),
             ):
                 _, _, found_lib = mc_config.discover_mooncake_paths()
                 self.assertEqual(found_lib, pkg_so)
+                missing = Path(tmp) / "missing.so"
+                with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "missing.so"):
+                    mc_runtime.load_mooncake_pg_lib(lib_path=missing)
+                with mock.patch.dict(os.environ, MOONCAKE_PG_LIB=str(missing)):
+                    with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "missing.so"):
+                        mc_runtime.load_mooncake_pg_lib()
+                    self.assertEqual(mc_config.discover_mooncake_paths(explicit_lib=pkg_dir)[2], pkg_so)
 
             # When discover finds nothing and no explicit lib_path/MOONCAKE_PG_LIB is set,
             # load_mooncake_pg_lib falls back to the dynamic linker ("libmooncake_pg.so").
             fake_cdll = mock.MagicMock()
             with (
                 mock.patch.dict(os.environ, clean_env, clear=True),
-                mock.patch.object(
-                    mc_runtime, "discover_mooncake_paths", return_value=(None, None, None)
-                ),
+                mock.patch.object(mc_config, "_mooncake_package_dirs", return_value=[]),
+                mock.patch.object(mc_config, "_SYSTEM_ROOTS", ()),
+                mock.patch.object(sys, "prefix", tmp),
                 mock.patch.object(mc_runtime, "_configure_lib_prototypes"),
                 mock.patch("ctypes.CDLL", return_value=fake_cdll) as cdll_mock,
             ):
                 loaded = mc_runtime.load_mooncake_pg_lib()
                 self.assertIs(loaded, fake_cdll)
-                cdll_mock.assert_called_once_with("libmooncake_pg.so", mode=mock.ANY)
+                self.assertEqual(cdll_mock.call_args.args[0], "libmooncake_pg.so")
 
-                # Explicit nonexistent lib_path must fail rather than falling back to system loader.
-                cdll_mock.reset_mock()
-                with self.assertRaises(mc_runtime.MooncakeRuntimeError):
-                    mc_runtime.load_mooncake_pg_lib(lib_path=Path(tmp) / "does-not-exist.so")
-                cdll_mock.assert_not_called()
+    def test_nccl_device_default_leaves_gin_backends_unrestricted(self) -> None:
+        flags = mc_config.backend_config(enable_nccl_device=True)["cuda"]["nvcc"]
+        self.assertIn("-DUSE_NCCL_DEVICE=1", flags)
+        self.assertFalse(any(f.startswith("-DNCCL_GIN_") for f in flags))
+        flags = mc_config.backend_config(enable_nccl_device=True, gin_backends=("gdaki",))["cuda"]["nvcc"]
+        self.assertIn("-DNCCL_GIN_GDAKI_ENABLE=1", flags)
+        self.assertIn("-DNCCL_GIN_PROXY_ENABLE=0", flags)
 
     def test_nccl_device_option_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                mc_config.backend_config(enable_nccl_device=True, nccl_include=tmp)
+            with mock.patch.dict(os.environ, NCCL_INCLUDE_DIR=tmp):
+                with self.assertRaises(FileNotFoundError):
+                    mc_config.backend_config(enable_nccl_device=True)
         with self.assertRaises(ValueError):
             mc_config.backend_config(enable_nccl_device=True, gin_backends=())
         with self.assertRaises(ValueError):
@@ -481,6 +524,55 @@ class TestMooncakeCodegen(unittest.TestCase):
         with self.assertRaises(ValueError):
             mc_ops.codegen_signal(action="none")  # type: ignore[arg-type]
 
+    def test_alltoall_lane_limit(self) -> None:
+        from examples.mooncake import alltoall
+
+        for lanes in (0, 33):
+            with self.assertRaisesRegex(ValueError, "transfer_lanes"):
+                alltoall.build_kernel(transfer_lanes=lanes)
+
+    def test_elastic_examples_validate_phase3a_fault_detection(self) -> None:
+        from examples.mooncake import allreduce_elastic as ar, moe_ep_elastic as ep
+
+        mask = [1, 1, 1]
+        valid_cases = (
+            ([0, 0, 0], [0, D.mooncake.SIGNAL_TIMED_OUT, 0]),
+            ([0, D.mooncake.TRANSFER_ROUTE_UNAVAILABLE, 0], [0, 0, 0]),
+            ([0, D.mooncake.TRANSFER_TIMED_OUT, 0], [0, 0, 0]),
+            ([0, D.mooncake.TRANSFER_FAILED, 0], [0, 0, 0]),
+        )
+        invalid_cases = (
+            ([0, 0, 0], [0, 0, 0]),
+            ([0, 0, 0], [0, D.mooncake.SIGNAL_TIMED_OUT, D.mooncake.SIGNAL_TIMED_OUT]),
+            ([0, 0, D.mooncake.TRANSFER_FAILED], [0, D.mooncake.SIGNAL_TIMED_OUT, 0]),
+            ([0, 99, 0], [0, 0, 0]),
+            ([0, D.mooncake.TRANSFER_FAILED, 0], [0, D.mooncake.SIGNAL_TIMED_OUT, 0]),
+            ([0, 0, 0], [0, 99, 0]),
+        )
+        with mock.patch.object(ep, "_make_local_batch", return_value=(None, None, None)):
+            for run, args in (
+                (ar._WorkerSession.run_expect_timeout, dict(value=1.0)),
+                (ep._EpWorkerSession.run_dispatch_expect_timeout,
+                 dict(routing=ep.ROUTING_3_RANKS, batch_id=3)),
+            ):
+                with self.subTest(example=run.__module__):
+                    for put, wait in valid_cases:
+                        session = SimpleNamespace(
+                            rank=0,
+                            _launch=lambda p=put, w=wait, **kw: ((p, w), None, mask),
+                            _launch_dispatch=lambda p=put, w=wait, **kw: ((p, w), mask, None, None, None),
+                        )
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(run(session, dead_rank=1, **args), ([0, 1, 0], mask))
+                    for put, wait in invalid_cases:
+                        session = SimpleNamespace(
+                            rank=0,
+                            _launch=lambda p=put, w=wait, **kw: ((p, w), None, mask),
+                            _launch_dispatch=lambda p=put, w=wait, **kw: ((p, w), mask, None, None, None),
+                        )
+                        with self.assertRaisesRegex(RuntimeError, "failed_peers"):
+                            run(session, dead_rank=1, **args)
+
     def test_type_hints_resolve(self) -> None:
         if sys.version_info < (3, 10):
             self.skipTest("PEP 604 union evaluation in get_type_hints requires Python 3.10+")
@@ -504,6 +596,110 @@ class TestMooncakeCodegen(unittest.TestCase):
 
 
 class TestMooncakeHostRuntime(unittest.TestCase):
+    def test_invalid_context_arguments_and_pointers(self) -> None:
+        ctx = D.mooncake.MooncakeContext
+        lib = _FakePgLib()
+        for rank, size, limit in (
+            (-1, 2, 2), (2, 2, 3), (1 << 32, 2, 2), (0, 0, 2),
+            (0, 1 << 32, None), (0, 2, 1), (0, 2, 65), (0, 2, 1 << 32),
+        ):
+            with self.subTest(rank=rank, size=size, limit=limit), self.assertRaises(ValueError):
+                ctx.connect(rank=rank, nranks=size, max_group_size=limit, _lib=lib)
+        with self.assertRaises(TypeError):
+            ctx.connect(rank=False, nranks=2, _lib=lib)
+        for ptr in (0, ctypes.c_void_p(), -1, 1 << 64):
+            with self.subTest(ptr=ptr):
+                with self.assertRaises(ValueError):
+                    ctx.from_raw(ptr)
+                with self.assertRaises(ValueError):
+                    ctx.from_existing(1, pg_comm=ptr, _lib=lib)
+                with self.assertRaises(ValueError):
+                    D.mooncake.MooncakeWindow(data_ptr=ptr, region_offset=0, nbytes=8)
+        with self.assertRaises(ValueError):
+            D.mooncake.MooncakeWindow(data_ptr=(1 << 64) - 1, region_offset=0, nbytes=2)
+        self.assertFalse(lib.calls)
+
+    def test_invalid_peers_events_and_window_bounds(self) -> None:
+        lib = _FakePgLib()
+        with D.mooncake.MooncakeContext.connect(rank=0, nranks=2, _lib=lib) as ctx:
+            win = ctx.alloc_window(16)
+            for peer in (-1, 2, 1 << 32):
+                with self.subTest(peer=peer):
+                    with self.assertRaises(ValueError):
+                        ctx.route_info(peer)
+                    with self.assertRaises(ValueError):
+                        ctx.push_link_events({peer: "success"})
+                    for op in (ctx.peer_state, ctx.activate_ranks, ctx.deactivate_ranks):
+                        with self.assertRaises(ValueError):
+                            op([peer])
+            for value in (-1, 1 << 64):
+                with self.assertRaises(ValueError):
+                    ctx.push_link_events({1: value})
+                with self.assertRaises(ValueError):
+                    ctx.alloc_window(value)
+                with self.assertRaises(ValueError):
+                    ctx.alloc_staging(1, alignment=value)
+                with self.assertRaises(ValueError):
+                    win.view((1,), "int32", byte_offset=value)
+            with self.assertRaises(TypeError):
+                ctx.push_link_events({1: True})
+            with self.assertRaises(TypeError):
+                win.view((1,), "int32", byte_offset=0.5)
+            with self.assertRaises(ValueError):
+                win.view((1,), "int32", byte_offset=13)
+            with self.assertRaises(ValueError):
+                ctx.alloc_window(16, alignment=3)
+
+    def test_device_api_version_mismatch_rolls_back_owned_handles_only(self) -> None:
+        lib = _FakePgLib()
+        lib.version += 1
+        with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "version"):
+            D.mooncake.MooncakeContext.from_existing(0x1001, _lib=lib)
+        self.assertFalse(lib.destroyed_ctxs)
+        with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "version"):
+            D.mooncake.MooncakeContext.connect(rank=0, nranks=2, _lib=lib)
+        self.assertEqual(lib.destroyed_comms, [0x2002])
+        self.assertEqual(lib.destroyed_ctxs, [0x1001])
+
+    def test_close_with_live_export_blocks_new_views_until_retry(self) -> None:
+        lib = _FakePgLib()
+        ctx = D.mooncake.MooncakeContext.connect(rank=0, nranks=2, _lib=lib)
+        win = ctx.alloc_window(16)
+        view = win.view((4,), "int32")
+        win._acquire_export_lease()
+        with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "DLPack"):
+            ctx.close()
+        self.assertFalse(lib.destroyed_comms or lib.destroyed_ctxs)
+        with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "closing"):
+            win.view((4,), "int32")
+        with self.assertRaises(BufferError):
+            view.__dlpack__()
+        win._release_export_lease()
+        ctx.close()
+        self.assertTrue(ctx.is_closed and win.is_closed)
+
+    def test_close_retries_only_unreleased_handles(self) -> None:
+        for failure in ("FreeRegion", "CommDestroy", "ContextDestroy"):
+            with self.subTest(failure=failure):
+                lib = _FakePgLib(fail_op=failure)
+                ctx = D.mooncake.MooncakeContext.connect(rank=0, nranks=2, _lib=lib)
+                win = ctx.alloc_window(16)
+                with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, failure):
+                    ctx.close()
+                self.assertFalse(ctx.is_closed)
+                with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "closing"):
+                    ctx.active_ranks()
+                with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "closing"):
+                    _ = ctx.device_handle
+                self.assertEqual(lib.destroyed_ctxs, [])
+                lib.fail_op = None
+                ctx.close()
+                ctx.close()
+                self.assertTrue(ctx.is_closed and win.is_closed)
+                self.assertEqual(lib.freed_slices, [100])
+                self.assertEqual(lib.destroyed_comms, [0x2002])
+                self.assertEqual(lib.destroyed_ctxs, [0x1001])
+
     def test_raw_context_and_window_lease_guards(self) -> None:
         ctx = D.mooncake.MooncakeContext.from_raw(
             0x123456, rank=1, nranks=4, device_index=2, clock_rate_khz=1_500_000
@@ -587,7 +783,7 @@ class TestMooncakeHostRuntime(unittest.TestCase):
         self.assertEqual(fake_lib.destroyed_comms, [0x2002])
         self.assertEqual(fake_lib.destroyed_ctxs, [0x1001])
 
-    def test_extension_join_and_process_group_bootstrap(self) -> None:
+    def test_extension_join(self) -> None:
         ext_lib = _FakePgLib(direct=False)
         with D.mooncake.MooncakeContext.connect(
             rank=2,
@@ -605,22 +801,94 @@ class TestMooncakeHostRuntime(unittest.TestCase):
             rinfo = ext_ctx.route_info(0)
             self.assertTrue(rinfo.reachable and not rinfo.directly_addressable)
 
-        pg_lib = _FakePgLib(direct=True)
-        fake_dist = mock.MagicMock()
-        fake_dist.is_initialized.return_value = True
-        fake_dist.get_rank.return_value = 0
-        fake_dist.get_world_size.return_value = 2
-        fake_dist.get_global_rank.return_value = 0
-        fake_dist.get_backend.return_value = "gloo"
-        fake_torch = mock.MagicMock()
-        fake_torch.cuda.is_available.return_value = True
-        fake_torch.cuda.current_device.return_value = 3
-        fake_torch.distributed = fake_dist
+    def test_process_group_coordinates_bootstrap_errors_and_address(self) -> None:
+        # Exercise both sides of the rendezvous, including the healthy peer of a failing rank.
+        def gather(results, local, *, group):
+            reports[group.rank] = local
+            barrier.wait(timeout=5)
+            results[:] = reports
 
-        with mock.patch.dict(sys.modules, {"torch": fake_torch, "torch.distributed": fake_dist}):
-            with D.mooncake.MooncakeContext.from_process_group(_lib=pg_lib) as ctx:
-                self.assertEqual(ctx.device_handle_int, 0xDEAD_BEEF_0000)
-                self.assertEqual(ctx.device_index, 3)
+        dist = SimpleNamespace(
+            is_initialized=lambda: True, get_backend=lambda group: "gloo",
+            get_rank=lambda group: group.rank, get_world_size=lambda group: 2,
+            get_global_rank=lambda group, i: i, all_gather_object=gather,
+        )
+        torch = SimpleNamespace(
+            distributed=dist, cuda=SimpleNamespace(is_available=lambda: True, current_device=lambda: 3)
+        )
+
+        def bootstrap(rank):
+            kwargs = {"_lib": libs[rank]}
+            if rank == 1 and failure == "missing.so":
+                kwargs = {"lib_path": Path(tmp) / failure}
+            with D.mooncake.MooncakeContext.from_process_group(SimpleNamespace(rank=rank), **kwargs) as ctx:
+                return ctx.rank, ctx.coordinator_addr
+
+        with (
+            mock.patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist, "mooncake.pg": None}),
+            tempfile.TemporaryDirectory() as tmp,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            for failed_rank, failure in (
+                (0, None), (0, "LaunchCoordinator"), (1, "ContextInitialize"), (1, "missing.so"),
+            ):
+                with self.subTest(failure=failure):
+                    reports = [None, None]
+                    barrier = threading.Barrier(2)
+                    libs = [_FakePgLib(), _FakePgLib()]
+                    libs[failed_rank].fail_op = failure
+                    tasks = [pool.submit(bootstrap, rank) for rank in range(2)]
+                    for rank, task in enumerate(tasks):
+                        if failure:
+                            message = f"rank {failed_rank}.*{failure}"
+                            with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, message):
+                                task.result()
+                            self.assertNotIn("CommCreate", [op for op, _ in libs[rank].calls])
+                        else:
+                            self.assertEqual(task.result(), (rank, "127.0.0.1:45678"))
+                        if rank != 1 or failure != "missing.so":
+                            self.assertEqual(libs[rank].destroyed_ctxs, [0x1001])
+
+    def test_borrowed_group_identity_library_and_lifetime(self) -> None:
+        class Group:
+            pass
+
+        dist = SimpleNamespace(
+            is_initialized=lambda: True, get_backend=lambda group: "mooncake",
+            get_rank=lambda group: 0, get_world_size=lambda group: 2,
+            get_global_rank=lambda group, i: i,
+        )
+        pg = SimpleNamespace(get_context_ptr=lambda: 0x1001, get_comm_ptr=lambda group: 0x2002)
+        modules = {"torch": SimpleNamespace(distributed=dist), "torch.distributed": dist, "mooncake.pg": pg}
+        group = Group()
+        lib = _FakePgLib()
+        borrow = D.mooncake.MooncakeContext.from_process_group
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, modules):
+            pg.__file__ = str(Path(tmp) / "pg.py")
+            sibling = Path(tmp) / "libmooncake_pg.so"
+            other = Path(tmp) / "other.so"
+            sibling.touch()
+            other.touch()
+            with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "conflicts"):
+                borrow(group, _lib=lib, lib_path=other)
+            with mock.patch.dict(os.environ, MOONCAKE_PG_LIB=str(other)):
+                with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "conflicts"):
+                    borrow(group, _lib=lib)
+            with mock.patch.object(dist, "get_global_rank", lambda group, i: 2 * i):
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    borrow(group, _lib=lib, lib_path=sibling)
+            lib.rank = 1
+            with self.assertRaisesRegex(mc_runtime.MooncakeRuntimeError, "group rank"):
+                borrow(group, _lib=lib, lib_path=sibling)
+            lib.rank = 0
+            owner = weakref.ref(group)
+            ctx = borrow(group, _lib=lib, lib_path=sibling)
+            del group
+            self.assertIsNotNone(owner())
+            self.assertEqual(ctx.epoch(), 1)
+            ctx.close()
+            self.assertIsNone(owner())
+            self.assertFalse(lib.destroyed_comms or lib.destroyed_ctxs)
 
     def test_from_existing_and_process_group_control_plane_reuse(self) -> None:
         # 1. Direct borrowing via MooncakeContext.from_existing
@@ -691,7 +959,6 @@ class TestMooncakeHostRuntime(unittest.TestCase):
         ext_coord_lib = _FakePgLib(direct=True)
         fake_dist.get_backend.return_value = "gloo"
         fake_dist.get_global_rank.return_value = 0
-        fake_dist.broadcast_object_list.reset_mock()
         fake_torch.cuda.is_available.return_value = True
         fake_torch.cuda.current_device.return_value = 0
         with mock.patch.dict(
@@ -699,14 +966,14 @@ class TestMooncakeHostRuntime(unittest.TestCase):
             {"torch": fake_torch, "torch.distributed": fake_dist},
         ):
             with D.mooncake.MooncakeContext.from_process_group(
-                coordinator_addr="10.0.0.1:45678",
+                coordinator_addr="192.0.2.1:45678",
                 _lib=ext_coord_lib,
             ) as ctx:
-                self.assertEqual(ctx.coordinator_addr, "10.0.0.1:45678")
+                self.assertEqual(ctx.coordinator_addr, "192.0.2.1:45678")
 
         self.assertNotIn("LaunchCoordinator", [c[0] for c in ext_coord_lib.calls])
-        self.assertIn(("ConnectCoordinator", (0x1001, b"10.0.0.1:45678")), ext_coord_lib.calls)
-        fake_dist.broadcast_object_list.assert_not_called()
+        self.assertIn(("ConnectCoordinator", (0x1001, b"192.0.2.1:45678")), ext_coord_lib.calls)
+        fake_dist.all_gather_object.assert_not_called()
 
     def test_bootstrap_rollback_on_device_handle_failure(self) -> None:
         fake_lib = _FakePgLib(fail_op="DeviceGetHandle")

@@ -5,14 +5,15 @@ Out-of-tree GPU communication bindings for [TVM TIRx](https://github.com/apache/
 > [!NOTE]
 > **Experimental (`D.mooncake`)**: Mooncake support lives on the `exp/mooncake` branch and targets [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
 > The current Mooncake Device API is exposed directly from `mooncake-pg`'s internal device transfer layer — originally designed for collectives — as an early prototype, **not** the final design or implementation; both host/device APIs and binary layouts are unstable.
-> See the PoCs: [multi-route All-to-All](examples/mooncake/alltoall.py), [elastic collective (AllReduce)](examples/mooncake/allreduce_elastic.py), and [simplified elastic MoE EP](examples/mooncake/moe_ep_elastic.py).
+> See the PoCs: [multi-route All-to-All](examples/mooncake/alltoall.py), [elastic collective (AllReduce)](examples/mooncake/allreduce_elastic.py), and [simplified elastic MoE dispatch/combine](examples/mooncake/moe_ep_elastic.py).
 
 ## Requirements & Install
 
 - Python >= 3.10, Linux, C++17 host compiler (`CXX`, `g++`, or `clang++`)
 - `apache-tvm-tirx`, `apache-tvm-ffi`
 - CUDA 12.8+ (NVCC) and NVIDIA NCCL 2.32+ (`nccl_device.h` + matching `libnccl.so.2`, `D.nccl`)
-- Optional: [kvcache-ai/Mooncake (`czh/mooncake-device-api-exp`)](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp) (`libmooncake_pg.so`, experimental `D.mooncake`), PyTorch (examples and GPU tests), `tirx-kernels` (`@txl.kernel` example)
+- Optional: PyTorch (examples and GPU tests), `tirx-kernels` (`@txl.kernel` example)
+- For the Mooncake Device API backend (`D.mooncake`), install `mooncake` from [kvcache-ai/Mooncake (`czh/mooncake-device-api-exp`)](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp) with `WITH_PG=ON USE_CUDA=ON` (`mooncake.pg` with `libmooncake_pg.so` beside it)
 
 ```bash
 pip install -e .                  # Base package (zero runtime dependencies)
@@ -109,11 +110,10 @@ torchrun --standalone --nproc_per_node=2 examples/nccl/alltoall_hybrid.py
 torchrun --standalone --nproc_per_node=2 examples/nccl/allreduce_rmsnorm_multimem.py
 torchrun --standalone --nproc_per_node=2 examples/nccl/allreduce_lsa_txl.py
 
-# Mooncake examples (experimental; requires kvcache-ai/Mooncake branch czh/mooncake-device-api-exp)
-# Set MOONCAKE_BUILD_DIR (or MOONCAKE_PG_LIB) if libmooncake_pg.so is not under $MOONCAKE_ROOT/build/mooncake-pg/src.
+# Mooncake examples (MOONCAKE_ROOT points to the matching Mooncake source tree for device headers)
 MOONCAKE_ROOT=/path/to/Mooncake torchrun --standalone --nproc_per_node=2 examples/mooncake/alltoall.py  # 2 GPUs: multi-route All-to-All
 MOONCAKE_ROOT=/path/to/Mooncake python3 examples/mooncake/allreduce_elastic.py                         # 3 GPUs: elastic collective + recovery
-MOONCAKE_ROOT=/path/to/Mooncake python3 examples/mooncake/moe_ep_elastic.py                            # 3 GPUs: simplified elastic MoE EP
+MOONCAKE_ROOT=/path/to/Mooncake python3 examples/mooncake/moe_ep_elastic.py                            # 3 GPUs: simplified elastic MoE dispatch/combine
 
 # Offline + 0-GPU TIRx codegen tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v

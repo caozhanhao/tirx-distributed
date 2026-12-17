@@ -3,6 +3,10 @@
 All operations in this module are thread-level and operate directly on
 Mooncake PG's ``DeviceTransferHandle`` across all four DTS routes
 (P2P, RDMA/IBGDA, NCCL Device, and HostProxy).
+
+Use a single publisher per naturally aligned 8-byte signal slot. For rolling
+counters, keep each increment and the producer-consumer distance below 2**63.
+NCCL GIN cannot attach ``"set"`` to a payload. Use ``"add"`` for portable puts.
 """
 
 from __future__ import annotations
@@ -551,7 +555,8 @@ def put(
     Returns ``int32`` ``TransferResult`` (``0=Succeeded, 1=RouteUnavailable,
     2=TimedOut, 3=Failed``). Pass ``wait=True`` to wait for local completion
     before reusing ``local_ptr``, or use :func:`put_async` + :func:`wait_ticket`
-    to overlap multiple transfers.
+    to overlap transfers on distinct lanes. Use ``signal_action="add"`` with a
+    single-publisher signal slot. NCCL GIN does not support attached ``"set"``.
     """
     action = _normalize_signal_action(signal_action, _SIGNAL_ACTION_MAP, "signal_action")
     call = make_op_call(
@@ -586,7 +591,12 @@ def put_async(
     signal_value=1,
     timeout_ticks=0,
 ):
-    """Thread-level async put writing a ``TransferTicket`` into ``ticket_ptr`` (64 bytes)."""
+    """Submit a put and store its 64-byte ticket at ``ticket_ptr``.
+
+    HostProxy allows one outstanding ticket per lane. Wait before reusing
+    that lane, and use distinct lanes and tickets for concurrent puts.
+    The same signal restrictions as :func:`put` apply. Timeout does not cancel a put.
+    """
     action = _normalize_signal_action(signal_action, _SIGNAL_ACTION_MAP, "signal_action")
     call = make_op_call(
         "dist.mooncake.put_async",
@@ -624,7 +634,11 @@ def signal(
     timeout_ticks=0,
     wait: bool = False,
 ):
-    """Thread-level remote signal (``"add"`` or ``"set"``) -> ``int32`` ``TransferResult``."""
+    """Signal a single-publisher, 8-byte aligned slot. Returns ``TransferResult``.
+
+    For ``"add"``, use a delta in [1, 2**63) and keep the producer and consumer
+    less than 2**63 apart. Some routes implement add as a read followed by a write.
+    """
     act = _normalize_signal_action(action, _STANDALONE_SIGNAL_MAP, "action")
     call = make_op_call(
         "dist.mooncake.signal",
@@ -648,7 +662,7 @@ def read_signal(local_signal_ptr):
 
 
 def wait_signal(local_signal_ptr, least, *, timeout_ticks=0):
-    """Thread-level wait until ``*local_signal_ptr >= least`` (rolling uint64) -> ``int32``."""
+    """Wait on an 8-byte aligned counter using rolling uint64 order (distance < 2**63)."""
     call = make_op_call(
         "dist.mooncake.wait_signal",
         [

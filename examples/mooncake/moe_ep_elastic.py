@@ -1,9 +1,9 @@
-"""Simplified elastic & fault-tolerant MoE Expert Parallelism (EP) PoC
-(Dispatch -> Expert -> Combine) using ``D.mooncake`` (``@T.function``).
+"""Simplified elastic & fault-tolerant MoE dispatch/combine PoC
+using ``D.mooncake`` (``@T.function``).
 
 This is a self-contained, simplified float32 EP proof of concept (not a 1:1
 port of ``mooncake-ep`` or DeepEP low-latency kernels). It demonstrates a
-complete MoE EP forward path across four live membership transitions using
+complete MoE dispatch/combine forward path across four live membership transitions using
 **two pre-compiled TIRx kernels**, a **runtime GPU ``expert_to_rank`` routing
 table**, and **one persistent PyTorch ``backend="mooncake"`` ProcessGroup**
 reused via ``D.mooncake.MooncakeContext.from_process_group()`` (zero kernel
@@ -15,20 +15,20 @@ recompilation, zero communicator teardown on survivors):
    Rank 2 joins dynamically via ``is_extension=True`` + ``ctx.join()`` while
    ranks 0 & 1 call ``ctx.activate_ranks([2])``; routing rebalances to
    ``expert_to_rank = [0, 0, 1, 1, 2, 2]`` (2 experts/rank).
-3. **Hard crash + device-side timeout + redundant-expert failover** ``{0, 2}``:
+3. **Hard crash + device-side fault detection + redundant-expert failover** ``{0, 2}``:
    - Rank 1 exits abruptly via ``os._exit(0)``.
-   - Survivors ``{0, 2}`` launch ``ep_dispatch`` with finite ``timeout_ticks``;
-     ``D.mooncake.wait_signal`` / ``put`` returns cleanly without GPU hang and
-     records ``failed_peers == [0, 1, 0]``.
+   - Survivors ``{0, 2}`` launch ``ep_dispatch`` with finite ``timeout_ticks``.
+     Either ``put`` fails and skips the wait (e.g. HostProxy or RDMA), or ``put``
+     succeeds and ``wait_signal`` times out (e.g. P2P). Both yield ``failed_peers == [0, 1, 0]``.
    - Survivors report positive/negative link evidence via
      ``ctx.push_link_events(...)`` and call ``ctx.sync_after_failure()``; the
      Coordinator auto-deactivates rank 1, and host reroutes rank 1's experts to
      redundant replicas on ``{0, 2}`` (``expert_to_rank = [0, 0, 0, 2, 2, 2]``).
-   - Full Dispatch -> Expert -> Combine completes with exact MoE reference match.
 4. **Live replacement** ``{0, 2} -> {0, 1*, 2}``:
    - A fresh process joins as rank 1; DTS hot-swaps rank 1's route in place
      and routing restores ``expert_to_rank = [0, 0, 1, 1, 2, 2]``.
-   - Full Dispatch -> Expert -> Combine completes with exact MoE reference match.
+
+Each completed EP step checks the PyTorch reference with ``allclose(atol=1e-4, rtol=1e-4)``.
 
 Run (requires >= 3 CUDA GPUs and ``mooncake.pg``)::
 
@@ -39,7 +39,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import os
-import socket
 import sys
 import time
 from pathlib import Path
@@ -49,9 +48,13 @@ import tirx_distributed as D
 
 try:
     from .._common import detect_cuda_arch
+    from ._elastic import run_elastic_workers
 except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    _here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(_here.parent))
+    sys.path.insert(0, str(_here))
     from _common import detect_cuda_arch
+    from _elastic import run_elastic_workers
 
 MAX_RANKS = 3
 NUM_EXPERTS = 6
@@ -84,8 +87,8 @@ def build_dispatch_kernel(
 ):
     from tvm_tirx.script import tirx as T
 
-    if transfer_lanes <= 0:
-        raise ValueError(f"transfer_lanes must be positive, got {transfer_lanes}")
+    if not 1 <= transfer_lanes <= 32:
+        raise ValueError(f"transfer_lanes must be in [1, 32], got {transfer_lanes}")
     cfg = backend_config or D.mooncake.backend_config(arch=arch)
     max_tokens_per_peer = tokens_per_rank * top_k
     meta_cols = ((1 + max_tokens_per_peer + 3) // 4) * 4
@@ -111,8 +114,7 @@ def build_dispatch_kernel(
         active_mask: T.Tensor((max_ranks,), "int32"),
         expected_sig: T.Tensor((max_ranks,), "int64"),
         tok_dst_slot: T.Tensor((tokens_per_rank, top_k), "int32"),
-        failed_peers: T.Tensor((max_ranks,), "int32"),
-        status: T.Tensor((1,), "int32"),
+        status: T.Tensor((2, max_ranks), "int32"),
         rank: T.int32,
         timeout_ticks: T.int64,
     ):
@@ -138,11 +140,10 @@ def build_dispatch_kernel(
             ty_args=[T.Tensor((max_ranks, meta_cols), "int32")],
         )
 
-        # 1. Reset failure flags and per-peer packed token counts.
+        # 1. Reset per-peer packed token counts.
         for pi in range(n_peer_iters):
             p = tid + pi * block_size
             if p < max_ranks:
-                failed_peers[p] = 0
                 disp_meta_send[p, 0] = 0
         T.cuda.cta_sync()
 
@@ -172,35 +173,33 @@ def build_dispatch_kernel(
                 disp_send[peer, slot, h] = tokens_in[t, h]
         T.cuda.cta_sync()
 
-        # 4. Push packed payloads + metadata (with fused signal-add(1)) to every
-        #    active peer (including self); threads 0..send_lanes-1 own transfer_lane 1:1.
+        # 4. Each put publishes its own payload with a weak signal-add(1);
+        #    when cnt == 0, all 4 DTS routes send only the signal for the first put.
         if tid < send_lanes:
             for pi in range(n_lane_iters):
                 peer = tid + pi * send_lanes
                 if peer < max_ranks:
                     if active_mask[peer] != 0:
                         cnt = disp_meta_send[peer, 0]
-                        peer_err: T.int32 = 0
-                        if cnt > 0:
-                            tok_bytes = T.cast(cnt, "uint64") * (hidden * 4)
-                            src_tok = D.mooncake.local_ptr(
-                                handle, disp_send_base + T.cast(peer, "uint64") * peer_tok_bytes
-                            )
-                            dst_tok_off = disp_recv_base + T.cast(rank, "uint64") * peer_tok_bytes
-                            put_rc = D.mooncake.put(
-                                handle,
-                                peer,
-                                src_tok,
-                                dst_tok_off,
-                                tok_bytes,
-                                transfer_lane=tid,
-                                signal_action="none",
-                                timeout_ticks=timeout_u64,
-                                wait=True,
-                            )
-                            if put_rc != 0:
-                                peer_err = 1
-                        if peer_err == 0:
+                        tok_bytes = T.cast(cnt, "uint64") * (hidden * 4)
+                        src_tok = D.mooncake.local_ptr(
+                            handle, disp_send_base + T.cast(peer, "uint64") * peer_tok_bytes
+                        )
+                        dst_tok_off = disp_recv_base + T.cast(rank, "uint64") * peer_tok_bytes
+                        tok_rc = D.mooncake.put(
+                            handle,
+                            peer,
+                            src_tok,
+                            dst_tok_off,
+                            tok_bytes,
+                            transfer_lane=tid,
+                            signal_action="add",
+                            signal_offset=my_sig_off,
+                            signal_value=1,
+                            timeout_ticks=timeout_u64,
+                            wait=True,
+                        )
+                        if tok_rc == 0:
                             meta_bytes = T.cast(cnt + 1, "uint64") * 4
                             src_meta = D.mooncake.local_ptr(
                                 handle, meta_send_base + T.cast(peer, "uint64") * peer_meta_bytes
@@ -219,37 +218,27 @@ def build_dispatch_kernel(
                                 timeout_ticks=timeout_u64,
                                 wait=True,
                             )
-                            if meta_rc != 0:
-                                peer_err = 1
-                        if peer_err != 0:
-                            failed_peers[peer] = 1
+                            status[0, peer] = meta_rc
+                        else:
+                            status[0, peer] = tok_rc
         T.cuda.cta_sync()
 
         # 5. Wait in parallel for all active peers' dispatch signals; advance expected_sig on arrival.
-        local_err: T.int32 = 0
         for pi in range(n_peer_iters):
             peer = tid + pi * block_size
             if peer < max_ranks:
                 if active_mask[peer] != 0:
-                    if failed_peers[peer] != 0:
-                        local_err = 1
-                    else:
+                    if status[0, peer] == 0:
                         peer_sig_ptr = D.mooncake.local_ptr(
                             handle, sig_base + T.cast(peer, "uint64") * 8
                         )
-                        target = expected_sig[peer] + 1
+                        target = expected_sig[peer] + 2
                         wrc = D.mooncake.wait_signal(
                             peer_sig_ptr, T.cast(target, "uint64"), timeout_ticks=timeout_u64
                         )
+                        status[1, peer] = wrc
                         if wrc == 0:
                             expected_sig[peer] = target
-                        else:
-                            failed_peers[peer] = 1
-                            local_err = 1
-
-        any_err = T.cuda.syncthreads_or(local_err)
-        if tid == 0:
-            status[0] = T.if_then_else(any_err != 0, T.int32(1), T.int32(0))
 
     return ep_dispatch
 
@@ -268,8 +257,8 @@ def build_combine_kernel(
 ):
     from tvm_tirx.script import tirx as T
 
-    if transfer_lanes <= 0:
-        raise ValueError(f"transfer_lanes must be positive, got {transfer_lanes}")
+    if not 1 <= transfer_lanes <= 32:
+        raise ValueError(f"transfer_lanes must be in [1, 32], got {transfer_lanes}")
     cfg = backend_config or D.mooncake.backend_config(arch=arch)
     max_tokens_per_peer = tokens_per_rank * top_k
     meta_cols = ((1 + max_tokens_per_peer + 3) // 4) * 4
@@ -294,8 +283,7 @@ def build_combine_kernel(
         active_mask: T.Tensor((max_ranks,), "int32"),
         expected_sig: T.Tensor((max_ranks,), "int64"),
         out: T.Tensor((tokens_per_rank, hidden), "float32"),
-        failed_peers: T.Tensor((max_ranks,), "int32"),
-        status: T.Tensor((1,), "int32"),
+        status: T.Tensor((2, max_ranks), "int32"),
         rank: T.int32,
         timeout_ticks: T.int64,
     ):
@@ -316,14 +304,7 @@ def build_combine_kernel(
             ty_args=[T.Tensor((max_ranks, meta_cols), "int32")],
         )
 
-        # 1. Reset failure flags.
-        for pi in range(n_peer_iters):
-            p = tid + pi * block_size
-            if p < max_ranks:
-                failed_peers[p] = 0
-        T.cuda.cta_sync()
-
-        # 2. Return expert outputs to each active source peer via fused put + signal-add(1).
+        # 1. Return expert outputs to each active source peer via fused put + signal-add(1).
         #    When cnt == 0, all 4 DTS routes automatically send only the signal.
         if tid < send_lanes:
             for pi in range(n_lane_iters):
@@ -349,18 +330,17 @@ def build_combine_kernel(
                             timeout_ticks=timeout_u64,
                             wait=True,
                         )
-                        if put_rc != 0:
-                            failed_peers[peer] = 1
+                        status[0, peer] = put_rc
         T.cuda.cta_sync()
 
-        # 3. Wait in parallel for every active peer's returned expert outputs;
+        # 2. Wait in parallel for every active peer's returned expert outputs;
         #    advance expected_sig on arrival.
         local_err: T.int32 = 0
         for pi in range(n_peer_iters):
             peer = tid + pi * block_size
             if peer < max_ranks:
                 if active_mask[peer] != 0:
-                    if failed_peers[peer] != 0:
+                    if status[0, peer] != 0:
                         local_err = 1
                     else:
                         peer_sig_ptr = D.mooncake.local_ptr(
@@ -373,14 +353,12 @@ def build_combine_kernel(
                         if wrc == 0:
                             expected_sig[peer] = target
                         else:
-                            failed_peers[peer] = 1
+                            status[1, peer] = wrc
                             local_err = 1
 
         any_err = T.cuda.syncthreads_or(local_err)
-        if tid == 0:
-            status[0] = T.if_then_else(any_err != 0, T.int32(1), T.int32(0))
 
-        # 4. Weighted Top-K reduction into local output tokens.
+        # 3. Weighted Top-K reduction into local output tokens.
         if any_err == 0:
             comb_recv = T.decl_tensor(
                 D.mooncake.local_ptr(handle, comb_recv_base),
@@ -503,8 +481,7 @@ class _EpWorkerSession:
         active_mask = torch.tensor(mask, dtype=torch.int32, device="cuda")
         expert_to_rank = torch.tensor(routing, dtype=torch.int32, device="cuda")
         tok_dst_slot = torch.empty((TOKENS_PER_RANK, TOP_K), dtype=torch.int32, device="cuda")
-        failed = torch.full((MAX_RANKS,), -1, dtype=torch.int32, device="cuda")
-        status = torch.full((1,), -1, dtype=torch.int32, device="cuda")
+        status = torch.zeros((2, MAX_RANKS), dtype=torch.int32, device="cuda")
         timeout_ticks = self.ctx.ms_to_ticks(timeout_ms)
 
         with tvm_ffi.use_torch_stream(torch.cuda.stream(torch.cuda.current_stream())):
@@ -521,15 +498,13 @@ class _EpWorkerSession:
                 active_mask,
                 self.disp_expected_sig,
                 tok_dst_slot,
-                failed,
                 status,
                 self.rank,
                 timeout_ticks,
             )
         torch.cuda.synchronize()
         return (
-            int(status.item()),
-            failed.cpu().tolist(),
+            status.tolist(),
             mask,
             expert_to_rank,
             active_mask,
@@ -554,9 +529,10 @@ class _EpWorkerSession:
                 continue
             exp_ids = disp_meta_recv[src_rank, 1 : 1 + cnt]
             received_set = set(exp_ids.cpu().tolist())
-            assert received_set <= owned_experts, (
-                f"rank={self.rank} received experts {received_set} outside owned {owned_experts}"
-            )
+            if not received_set <= owned_experts:
+                raise RuntimeError(
+                    f"rank={self.rank} received experts {received_set} outside {owned_experts}"
+                )
             x = disp_recv[src_rank, :cnt]
             w = self.expert_weights[exp_ids.long()]
             y = torch.nn.functional.silu(torch.bmm(x.unsqueeze(1), w).squeeze(1))
@@ -578,8 +554,7 @@ class _EpWorkerSession:
         import tvm_ffi
 
         out = torch.empty((TOKENS_PER_RANK, HIDDEN), dtype=torch.float32, device="cuda")
-        failed = torch.full((MAX_RANKS,), -1, dtype=torch.int32, device="cuda")
-        status = torch.full((1,), -1, dtype=torch.int32, device="cuda")
+        status = torch.zeros((2, MAX_RANKS), dtype=torch.int32, device="cuda")
         timeout_ticks = self.ctx.ms_to_ticks(timeout_ms)
 
         with tvm_ffi.use_torch_stream(torch.cuda.stream(torch.cuda.current_stream())):
@@ -596,13 +571,12 @@ class _EpWorkerSession:
                 active_mask,
                 self.comb_expected_sig,
                 out,
-                failed,
                 status,
                 self.rank,
                 timeout_ticks,
             )
         torch.cuda.synchronize()
-        return int(status.item()), failed.cpu().tolist(), out
+        return status.tolist(), out
 
     def run_ep_step(
         self,
@@ -620,19 +594,17 @@ class _EpWorkerSession:
         tokens, topk_idx, topk_weights = _make_local_batch(seed)
 
         # 1. Dispatch tokens according to current expert_to_rank table.
-        st, failed, mask, expert_to_rank, active_mask, tok_dst_slot = self._launch_dispatch(
+        (put, wait), mask, expert_to_rank, active_mask, tok_dst_slot = self._launch_dispatch(
             tokens=tokens, topk_idx=topk_idx, routing=routing, timeout_ms=timeout_ms
         )
-        assert st == D.mooncake.SIGNAL_REACHED, (
-            f"rank={self.rank} {label} dispatch status={st} failed={failed}"
-        )
-        assert mask == expected_mask, f"rank={self.rank} {label} mask={mask} != {expected_mask}"
+        if any(put) or any(wait) or mask != expected_mask:
+            raise RuntimeError(f"rank={self.rank} {label} dispatch put={put} wait_signal={wait} mask={mask}")
 
         # 2. Local expert MLP directly on zero-copy DTS DLPack views.
         processed = self._run_local_experts(mask=mask, routing=routing)
 
         # 3. Combine processed expert outputs back to origin ranks & reduce Top-K.
-        cst, comb_failed, out = self._launch_combine(
+        (put, wait), out = self._launch_combine(
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             tok_dst_slot=tok_dst_slot,
@@ -640,15 +612,15 @@ class _EpWorkerSession:
             active_mask=active_mask,
             timeout_ms=timeout_ms,
         )
-        assert cst == D.mooncake.SIGNAL_REACHED, (
-            f"rank={self.rank} {label} combine status={cst} failed={comb_failed}"
-        )
+        if any(put) or any(wait):
+            raise RuntimeError(f"rank={self.rank} {label} combine put={put} wait_signal={wait}")
 
         # 4. Verify mathematical invariance against local PyTorch MoE reference.
         ref = _moe_reference(tokens, topk_idx, topk_weights, self.expert_weights)
-        assert torch.allclose(out, ref, atol=1e-4, rtol=1e-4), (
-            f"rank={self.rank} {label} MoE output mismatch: max_diff={(out - ref).abs().max().item()}"
-        )
+        if not torch.allclose(out, ref, atol=1e-4, rtol=1e-4):
+            raise RuntimeError(
+                f"rank={self.rank} {label} MoE output mismatch: max_diff={(out - ref).abs().max().item()}"
+            )
 
         # Feed positive link evidence for healthy active peers to the control plane.
         self.ctx.push_link_events(
@@ -660,13 +632,24 @@ class _EpWorkerSession:
         self, *, routing: tuple[int, ...], batch_id: int, dead_rank: int, timeout_ms: float = 1500
     ) -> tuple[list[int], list[int]]:
         tokens, topk_idx, _ = _make_local_batch(7000 + batch_id * 100 + self.rank)
-        st, failed, mask, _, _, _ = self._launch_dispatch(
+        (put, wait), mask, _, _, _ = self._launch_dispatch(
             tokens=tokens, topk_idx=topk_idx, routing=routing, timeout_ms=timeout_ms
         )
-        assert st == D.mooncake.SIGNAL_TIMED_OUT, (
-            f"rank={self.rank} expected dispatch timeout after rank {dead_rank} crash, got status={st}"
-        )
-        assert failed[dead_rank] == 1, f"rank={self.rank} expected failed[{dead_rank}]=1, got {failed}"
+        failed = [int(p != 0 or w != 0) for p, w in zip(put, wait)]
+        expected = [int(peer == dead_rank) for peer in range(MAX_RANKS)]
+        if failed != expected or (put[dead_rank], wait[dead_rank]) not in (
+            (0, D.mooncake.SIGNAL_TIMED_OUT),
+            (D.mooncake.TRANSFER_ROUTE_UNAVAILABLE, 0),
+            (D.mooncake.TRANSFER_TIMED_OUT, 0),
+            (D.mooncake.TRANSFER_FAILED, 0),
+        ):
+            raise RuntimeError(
+                f"rank={self.rank} expected a put failure or wait_signal timeout only for peer {dead_rank}, "
+                f"got put={put} wait_signal={wait} failed_peers={failed}"
+            )
+        if self.rank == 0:
+            cause = f"put rc={put[dead_rank]}" if put[dead_rank] else "wait_signal timed out"
+            print(f"[PASS] Phase 3a (fault detection): EP dispatch {cause}, failed_peers={failed}")
         return failed, mask
 
     def admit_rank(self, peer: int) -> None:
@@ -676,7 +659,8 @@ class _EpWorkerSession:
             desc=f"rank {self.rank} waiting for peer {peer}",
         )
         resp = self.ctx.activate_ranks([peer])
-        assert resp.applied, f"rank={self.rank} activate_ranks([{peer}]) failed: {resp}"
+        if not resp.applied:
+            raise RuntimeError(f"rank={self.rank} activate_ranks([{peer}]) failed: {resp}")
 
     def reconcile_failure(self, failed: list[int], mask: list[int]) -> None:
         import torch
@@ -689,10 +673,8 @@ class _EpWorkerSession:
             }
         )
         sync_resp = self.ctx.sync_after_failure()
-        assert sync_resp.status in (
-            D.mooncake.SYNC_RECONCILED,
-            D.mooncake.SYNC_NO_PENDING,
-        ), f"rank={self.rank} sync_after_failure failed: {sync_resp}"
+        if sync_resp.status not in (D.mooncake.SYNC_RECONCILED, D.mooncake.SYNC_NO_PENDING):
+            raise RuntimeError(f"rank={self.rank} sync_after_failure failed: {sync_resp}")
         # Reset deactivated slots so any stray signal from a crashed incarnation
         # cannot cause a false wakeup when a replacement joins that rank.
         for p, active in enumerate(self.ctx.active_ranks()):
@@ -827,17 +809,13 @@ def _open_session(
 def _run_survivor_recovery(session: _EpWorkerSession, events: dict[str, Any]) -> None:
     """Shared Phases 3a -> 3b -> 4 flow for surviving ranks {0, 2}."""
     rank = session.rank
-    assert events["rank1_reaped"].wait(timeout=60.0)
+    if not events["rank1_reaped"].wait(timeout=60.0):
+        raise TimeoutError("Timed out waiting for rank1_reaped")
 
-    # Phase 3a: Detect dead rank 1 cleanly during Dispatch (no GPU hang).
+    # Phase 3a: Only the crashed peer should fail.
     failed, mask = session.run_dispatch_expect_timeout(
         routing=ROUTING_3_RANKS, batch_id=3, dead_rank=BROKEN_RANK
     )
-    if rank == 0:
-        print(
-            f"[PASS] Phase 3a (fault detection): EP dispatch timed out cleanly, "
-            f"failed_peers={failed}"
-        )
 
     # Phase 3b: Report link evidence -> Coordinator auto-deactivates rank 1 ->
     # reroute rank 1's experts onto redundant replicas on {0, 2}.
@@ -930,7 +908,8 @@ def extension_worker(
 ) -> None:
     """Late-joining rank 2: joins in Phase 2, then survives Phase 3 & Phase 4."""
     def _body() -> None:
-        assert events["start_extension"].wait(timeout=60.0)
+        if not events["start_extension"].wait(timeout=60.0):
+            raise TimeoutError("Timed out waiting for start_extension")
         with _open_session(
             rank,
             nranks=MAX_RANKS,
@@ -955,7 +934,8 @@ def replacement_worker(
 ) -> None:
     """Fresh replacement rank 1*: joins in Phase 4 and resumes experts [2, 3]."""
     def _body() -> None:
-        assert events["start_replacement"].wait(timeout=60.0)
+        if not events["start_replacement"].wait(timeout=60.0):
+            raise TimeoutError("Timed out waiting for start_replacement")
         with _open_session(
             rank,
             nranks=MAX_RANKS,
@@ -975,15 +955,8 @@ def replacement_worker(
     _run_role("replacement", rank, result_queue, _body)
 
 
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def main() -> None:
     import torch
-    import torch.multiprocessing as mp
 
     if torch.cuda.device_count() < MAX_RANKS:
         raise RuntimeError(
@@ -991,39 +964,8 @@ def main() -> None:
             f"found {torch.cuda.device_count()}"
         )
 
-    master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-    master_port = int(os.environ.get("MASTER_PORT", str(_find_free_port())))
-
-    mp_ctx = mp.get_context("spawn")
-    result_queue = mp_ctx.Queue()
-    events = {
-        name: mp_ctx.Event()
-        for name in ("start_extension", "rank1_reaped", "start_replacement")
-    }
-
-    p0 = mp_ctx.Process(target=primary_worker, args=(0, master_addr, master_port, events, result_queue))
-    p1 = mp_ctx.Process(target=primary_worker, args=(1, master_addr, master_port, events, result_queue))
-    p2 = mp_ctx.Process(target=extension_worker, args=(2, master_addr, master_port, events, result_queue))
-    p1_rep = mp_ctx.Process(
-        target=replacement_worker, args=(1, master_addr, master_port, events, result_queue)
-    )
-
-    for proc in (p0, p1, p2, p1_rep):
-        proc.start()
-
-    # Reap crashed rank 1 before survivors launch Phase 3a so its process is genuinely gone.
-    p1.join(timeout=180.0)
-    assert p1.exitcode == 0, f"original rank 1 exited unexpectedly with code {p1.exitcode}"
-    events["rank1_reaped"].set()
-
-    for name, proc in (("p0", p0), ("p2", p2), ("p1_rep", p1_rep)):
-        proc.join(timeout=240.0)
-        assert proc.exitcode == 0, f"{name} failed with exitcode={proc.exitcode}"
-
-    results = [result_queue.get(timeout=5.0) for _ in range(4)]
-    for role, rank, status in results:
-        assert status in ("ok", "crashed_intentionally"), f"Worker ({role}, {rank}) failed: {status}"
-    print("[PASS] examples/mooncake/moe_ep_elastic.py: all 4 elastic MoE EP phases succeeded")
+    run_elastic_workers(primary_worker, extension_worker, replacement_worker)
+    print("[PASS] examples/mooncake/moe_ep_elastic.py: all 4 elastic MoE dispatch/combine phases succeeded")
 
 
 if __name__ == "__main__":
