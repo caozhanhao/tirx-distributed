@@ -1,6 +1,9 @@
 # tirx-distributed
 
-Out-of-tree GPU communication bindings for [TVM TIRx](https://tvm.apache.org/tirx/). Currently supports the NVIDIA NCCL 2.32+ Device API.
+Out-of-tree GPU communication bindings for [TVM TIRx](https://github.com/apache/tvm-tirx). Currently supports the NVIDIA NCCL 2.32+ Device API.
+
+> [!NOTE]
+> **Experimental (`D.mooncake`)**: An early prototype of [Mooncake](https://github.com/kvcache-ai/Mooncake) Device API bindings — including elastic collective and simplified MoE EP PoCs — is available on the [`exp/mooncake`](https://github.com/caozhanhao/tirx-distributed/tree/exp/mooncake) branch, targeting [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
 
 ## Requirements & Install
 
