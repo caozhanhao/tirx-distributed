@@ -552,7 +552,7 @@ class TestCommonAndRuntime(unittest.TestCase):
                 self.assertIn(term, op.__doc__, op.__name__)
 
     def test_nccl_example_attribution(self):
-        examples = Path(__file__).resolve().parents[1] / "examples"
+        examples = Path(__file__).resolve().parents[1] / "examples" / "nccl"
         for script, source in (("alltoall_hybrid.py", "03_alltoall_hybrid"),
                                ("allreduce_rmsnorm_multimem.py", "02_rmsnorm_multimem")):
             header = (examples / script).read_text().split('"""', 1)[0]
@@ -577,15 +577,15 @@ class TestCommonAndRuntime(unittest.TestCase):
             sys.path.insert(0, repo_root)
         try:
             from examples._common import detect_cuda_arch, torch_dist
-            from examples.allreduce_rmsnorm_multimem import (
+            from examples.nccl.allreduce_rmsnorm_multimem import (
                 build_kernel as build_ar_rms,
                 main as main_ar_rms,
             )
-            from examples.alltoall_hybrid import (
+            from examples.nccl.alltoall_hybrid import (
                 build_kernel as build_hybrid,
                 main as main_hybrid,
             )
-            from examples.allreduce_lsa_txl import (
+            from examples.nccl.allreduce_lsa_txl import (
                 build_kernel as build_ar_txl,
                 main as main_ar_txl,
             )

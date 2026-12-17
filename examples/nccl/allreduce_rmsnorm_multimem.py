@@ -17,16 +17,20 @@ Comm-compute fusion example (TIRx port of NCCL ``07_kernel_fusion/02_rmsnorm_mul
 
 Run (requires single LSA domain with NVLS Multimem support, e.g. NVSwitch H20 / B300)::
 
-    torchrun --nproc_per_node=2 examples/allreduce_rmsnorm_multimem.py
+    torchrun --nproc_per_node=2 examples/nccl/allreduce_rmsnorm_multimem.py
 """
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import tirx_distributed as D
 
 try:
-    from ._common import detect_cuda_arch, torch_dist
+    from .._common import detect_cuda_arch, torch_dist
 except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from _common import detect_cuda_arch, torch_dist
 
 

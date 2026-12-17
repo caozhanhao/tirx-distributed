@@ -258,8 +258,11 @@ class TestTirxIntegration(unittest.TestCase):
             self.assertIn(fragment, combined)
 
     def test_all_script_example_kernels_build_and_emit_cuda_source(self):
-        from examples.allreduce_rmsnorm_multimem import build_kernel as rmsnorm
-        from examples.alltoall_hybrid import build_kernel as hybrid
+        from examples.mooncake.allreduce_elastic import build_kernel as mc_allreduce_elastic
+        from examples.mooncake.alltoall import build_kernel as mc_alltoall
+        from examples.mooncake.moe_ep_elastic import build_kernel as mc_moe_ep_elastic
+        from examples.nccl.allreduce_rmsnorm_multimem import build_kernel as rmsnorm
+        from examples.nccl.alltoall_hybrid import build_kernel as hybrid
 
         _, src, _ = self.check_cuda(rmsnorm(hidden_size=256, num_ctas=2, block_size=64))
         self.assertIn("multimem.ld_reduce.relaxed.sys.global.add.v4.f32", src)
@@ -269,8 +272,20 @@ class TestTirxIntegration(unittest.TestCase):
         self.assertIn("gin.waitSignal(", src)
         self.assertIn("ncclBarrierSession<", src)
 
+        for label, fn in (
+            ("mc_alltoall", mc_alltoall()),
+            ("mc_allreduce_elastic", mc_allreduce_elastic()),
+            *zip(("mc_ep_dispatch", "mc_ep_combine"), mc_moe_ep_elastic()),
+        ):
+            with self.subTest(kernel=label):
+                mc_src = self.source(fn)
+                self.assertIn("#include <device_comm/mooncake_pg_device.cuh>", mc_src)
+                self.assertIn("tirx_dist_mc_put_sync_", mc_src)
+                self.assertIn("tirx_dist_mc_wait_signal(", mc_src)
+                self.assertNotIn("dist.mooncake.", mc_src)
+
     def test_script_example_shape_guards(self):
-        from examples.allreduce_rmsnorm_multimem import build_kernel
+        from examples.nccl.allreduce_rmsnorm_multimem import build_kernel
 
         for kw in (dict(hidden_size=0), dict(hidden_size=65), dict(hidden_size=16384),
                    dict(block_size=16), dict(block_size=96), dict(block_size=2048)):
@@ -307,7 +322,7 @@ class TestTirxIntegration(unittest.TestCase):
             import tirx_kernels.tirx_lite  # noqa: F401
         except ImportError:
             self.skipTest("tirx_kernels not installed")
-        from examples.allreduce_lsa_txl import build_kernel
+        from examples.nccl.allreduce_lsa_txl import build_kernel
 
         for n in (2, 3):
             with self.subTest(lsa_size=n):

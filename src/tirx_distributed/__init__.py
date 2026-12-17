@@ -21,7 +21,7 @@ exposes direct, first-class TIRx bindings per communication library:
 
 from __future__ import annotations
 
-from . import common, nccl
+from . import common, mooncake, nccl
 from .common.ir import has_tvm_tirx
 
 __version__ = "0.1.0"
@@ -30,5 +30,6 @@ __all__ = [
     "__version__",
     "common",
     "has_tvm_tirx",
+    "mooncake",
     "nccl",
 ]

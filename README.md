@@ -1,16 +1,18 @@
 # tirx-distributed
 
-Out-of-tree GPU communication bindings for [TVM TIRx](https://github.com/apache/tvm-tirx). Currently supports the NVIDIA NCCL 2.32+ Device API.
+Out-of-tree GPU communication bindings for [TVM TIRx](https://github.com/apache/tvm-tirx). Supports the NVIDIA NCCL 2.32+ Device API, plus experimental support for the [Mooncake](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp) Device API.
 
 > [!NOTE]
-> **Experimental (`D.mooncake`)**: An early prototype of [Mooncake](https://github.com/kvcache-ai/Mooncake) Device API bindings — including [elastic collective](https://github.com/caozhanhao/tirx-distributed/blob/exp/mooncake/examples/mooncake/allreduce_elastic.py) and [simplified elastic MoE dispatch/combine](https://github.com/caozhanhao/tirx-distributed/blob/exp/mooncake/examples/mooncake/moe_ep_elastic.py) PoCs — is available on the [`exp/mooncake`](https://github.com/caozhanhao/tirx-distributed/tree/exp/mooncake) branch, targeting [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
+> **Experimental (`D.mooncake`)**: Mooncake support lives on the `exp/mooncake` branch and targets [`kvcache-ai/Mooncake@czh/mooncake-device-api-exp`](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp).
+> The current Mooncake Device API is exposed directly from `mooncake-pg`'s internal device transfer layer — originally designed for collectives — as an early prototype, **not** the final design or implementation; both host/device APIs and binary layouts are unstable.
+> See the PoCs: [multi-route All-to-All](examples/mooncake/alltoall.py), [elastic collective (AllReduce)](examples/mooncake/allreduce_elastic.py), and [simplified elastic MoE EP](examples/mooncake/moe_ep_elastic.py).
 
 ## Requirements & Install
 
 - Python >= 3.10, Linux, C++17 host compiler (`CXX`, `g++`, or `clang++`)
 - `apache-tvm-tirx`, `apache-tvm-ffi`
-- CUDA 12.8+ (NVCC) and NVIDIA NCCL 2.32+ (`nccl_device.h` + matching `libnccl.so.2`)
-- Optional: PyTorch (examples and GPU tests), `tirx-kernels` (`@txl.kernel` example)
+- CUDA 12.8+ (NVCC) and NVIDIA NCCL 2.32+ (`nccl_device.h` + matching `libnccl.so.2`, `D.nccl`)
+- Optional: [kvcache-ai/Mooncake (`czh/mooncake-device-api-exp`)](https://github.com/kvcache-ai/Mooncake/tree/czh/mooncake-device-api-exp) (`libmooncake_pg.so`, experimental `D.mooncake`), PyTorch (examples and GPU tests), `tirx-kernels` (`@txl.kernel` example)
 
 ```bash
 pip install -e .                  # Base package (zero runtime dependencies)
@@ -23,14 +25,16 @@ pip install -e '.[tirx,examples]' # Include TIRx, FFI, PyTorch, and tirx-kernels
 
 | Area | Key Symbols |
 | --- | --- |
-| **Host runtime** | `D.nccl.NcclContext`, `NcclWindow` (zero-copy DLPack via `.view(...)`), `NcclDevCommConfig`, `D.nccl.backend_config(...)` |
-| **Window pointers** | `D.nccl.get_local_ptr`, `get_lsa_ptr`, `get_peer_ptr`, `get_lsa_multimem_ptr` |
-| **Barriers** | `D.nccl.barrier.lsa_sync`, `gin_sync`, `sync` (LSA / GIN / hybrid world, optional `timeout_cycles`) |
-| **GIN** | `D.nccl.gin.put`, `put_value`, `get`, `signal`, `flush`, `flush_async`, `wait_request`, `{read,wait,reset}_{signal,counter}` |
+| **NCCL host runtime** | `D.nccl.NcclContext`, `NcclWindow` (zero-copy DLPack via `.view(...)`), `NcclDevCommConfig`, `D.nccl.backend_config(...)` |
+| **NCCL window pointers** | `D.nccl.get_local_ptr`, `get_lsa_ptr`, `get_peer_ptr`, `get_lsa_multimem_ptr` |
+| **NCCL barriers** | `D.nccl.barrier.lsa_sync`, `gin_sync`, `sync` (LSA / GIN / hybrid world, optional `timeout_cycles`) |
+| **NCCL GIN** | `D.nccl.gin.put`, `put_value`, `get`, `signal`, `flush`, `flush_async`, `wait_request`, `{read,wait,reset}_{signal,counter}` |
+| **Mooncake host & elastic** | `D.mooncake.MooncakeContext` (`connect`, `from_process_group`, `from_existing`, `activate_ranks`, `deactivate_ranks`, `join`, `push_link_events`, `sync_after_failure`), `MooncakeWindow`, `D.mooncake.backend_config(...)` |
+| **Mooncake device ops** | `D.mooncake.{local_ptr,remote_ptr,route_type,is_direct}`, `put`, `put_async`, `wait_ticket`, `signal`, `read_signal`, `wait_signal` |
 
 ## Example: Hybrid All-to-All
 
-Intra-node peers copy over NVLink (LSA) while remote peers transfer over GIN. See [examples/alltoall_hybrid.py](examples/alltoall_hybrid.py) for the complete host setup, window allocation, and runnable `torchrun` script:
+Intra-node peers copy over NVLink (LSA) while remote peers transfer over GIN. See [examples/nccl/alltoall_hybrid.py](examples/nccl/alltoall_hybrid.py) for the complete host setup, window allocation, and runnable `torchrun` script:
 
 ```python
 from tvm_tirx.script import tirx as T
@@ -100,10 +104,16 @@ def build_alltoall(backend_config, num_ctas=16, block_size=256):
 ## Running Examples & Tests
 
 ```bash
-# Examples
-torchrun --standalone --nproc_per_node=2 examples/alltoall_hybrid.py
-torchrun --standalone --nproc_per_node=2 examples/allreduce_rmsnorm_multimem.py
-torchrun --standalone --nproc_per_node=2 examples/allreduce_lsa_txl.py
+# NCCL examples
+torchrun --standalone --nproc_per_node=2 examples/nccl/alltoall_hybrid.py
+torchrun --standalone --nproc_per_node=2 examples/nccl/allreduce_rmsnorm_multimem.py
+torchrun --standalone --nproc_per_node=2 examples/nccl/allreduce_lsa_txl.py
+
+# Mooncake examples (experimental; requires kvcache-ai/Mooncake branch czh/mooncake-device-api-exp)
+# Set MOONCAKE_BUILD_DIR (or MOONCAKE_PG_LIB) if libmooncake_pg.so is not under $MOONCAKE_ROOT/build/mooncake-pg/src.
+MOONCAKE_ROOT=/path/to/Mooncake torchrun --standalone --nproc_per_node=2 examples/mooncake/alltoall.py  # 2 GPUs: multi-route All-to-All
+MOONCAKE_ROOT=/path/to/Mooncake python3 examples/mooncake/allreduce_elastic.py                         # 3 GPUs: elastic collective + recovery
+MOONCAKE_ROOT=/path/to/Mooncake python3 examples/mooncake/moe_ep_elastic.py                            # 3 GPUs: simplified elastic MoE EP
 
 # Offline + 0-GPU TIRx codegen tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v

@@ -20,7 +20,7 @@ def detect_cuda_arch() -> str:
 
 @contextmanager
 def torch_dist(backend: str = "nccl"):
-    """Bind ``LOCAL_RANK``, initialize ``torch.distributed``, and yield ``(rank, world, group)``."""
+    """Bind ``LOCAL_RANK`` CUDA device, initialize ``torch.distributed``, and yield ``(rank, world, group)``."""
     import torch
     import torch.distributed as dist
 

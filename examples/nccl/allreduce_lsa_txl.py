@@ -10,16 +10,19 @@ Demonstrates ``tirx-lite`` (``TIRx-kernels`` frontend) integration with NCCL LSA
 
 Run (requires ``tvm_tirx`` + ``tirx_kernels`` + PyTorch + NCCL 2.32.x)::
 
-    torchrun --nproc_per_node=2 examples/allreduce_lsa_txl.py
+    torchrun --nproc_per_node=2 examples/nccl/allreduce_lsa_txl.py
 """
 
+import sys
+from pathlib import Path
 from typing import Optional
 
 import tirx_distributed as D
 
 try:
-    from ._common import detect_cuda_arch, torch_dist
+    from .._common import detect_cuda_arch, torch_dist
 except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from _common import detect_cuda_arch, torch_dist
 
 

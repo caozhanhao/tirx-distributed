@@ -15,19 +15,22 @@ Minimal end-to-end communication example (TIRx port of NCCL ``06_device_api/03_a
 
 Run (works on single-node H20 as well as multi-node RDMA)::
 
-    torchrun --nproc_per_node=2 examples/alltoall_hybrid.py
-    GIN_TYPE=proxy torchrun --nproc_per_node=2 examples/alltoall_hybrid.py
+    torchrun --nproc_per_node=2 examples/nccl/alltoall_hybrid.py
+    GIN_TYPE=proxy torchrun --nproc_per_node=2 examples/nccl/alltoall_hybrid.py
 """
 
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 
 import tirx_distributed as D
 
 try:
-    from ._common import detect_cuda_arch, torch_dist
+    from .._common import detect_cuda_arch, torch_dist
 except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from _common import detect_cuda_arch, torch_dist
 
 
